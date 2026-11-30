@@ -12,6 +12,15 @@ const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json());
 
+// Prevent Cloudflare / CDN / mobile browser caching on all dynamic API endpoints
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
+  next();
+});
+
 // Initialize Gemini SDK with User-Agent header
 let aiClient: GoogleGenAI | null = null;
 function getGeminiClient(): GoogleGenAI | null {
@@ -197,33 +206,109 @@ interface OandaGoldQuote {
   low: number;
   change: number;
   volume: number;
+  source?: string;
 }
 
 let cachedOandaQuote: { quote: OandaGoldQuote; timestamp: number } | null = null;
 
+async function fetchSwissquoteBbo(base: string, quoteCurrency: string): Promise<{ bid: number; ask: number; mid: number; ts: number } | null> {
+  try {
+    const res = await fetch(
+      `https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/${base}/${quoteCurrency}`,
+      {
+        headers: { 'User-Agent': 'PrecisionScalpAI/1.0' },
+        signal: AbortSignal.timeout(3000),
+      }
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!Array.isArray(data) || data.length === 0) return null;
+
+    let bestQuote: { bid: number; ask: number; mid: number; ts: number } | null = null;
+    for (const serverEntry of data) {
+      const ts = Number(serverEntry?.ts || 0);
+      const profiles = serverEntry?.spreadProfilePrices;
+      if (!Array.isArray(profiles) || profiles.length === 0) continue;
+      const elite = profiles.find((p: any) => p.spreadProfile === 'elite')
+        || profiles.find((p: any) => p.spreadProfile === 'prime')
+        || profiles[0];
+      const bid = Number(elite?.bid);
+      const ask = Number(elite?.ask);
+      if (Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0) {
+        const mid = (bid + ask) / 2;
+        if (!bestQuote || ts > bestQuote.ts) {
+          bestQuote = { bid, ask, mid, ts };
+        }
+      }
+    }
+    return bestQuote;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchOkxTicker(instId: string): Promise<{
+  close: number;
+  bid: number;
+  ask: number;
+  open: number;
+  high: number;
+  low: number;
+  change: number;
+  volume: number;
+} | null> {
+  try {
+    const res = await fetch(`https://www.okx.com/api/v5/market/ticker?instId=${encodeURIComponent(instId)}`, {
+      headers: { 'User-Agent': 'PrecisionScalpAI/1.0' },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    const row = json?.data?.[0];
+    if (!row?.last) return null;
+    const close = parseFloat(row.last);
+    const bid = parseFloat(row.bidPx || row.last);
+    const ask = parseFloat(row.askPx || row.last);
+    const open = parseFloat(row.open24h || row.last);
+    const high = parseFloat(row.high24h || row.last);
+    const low = parseFloat(row.low24h || row.last);
+    const volume = parseFloat(row.volCcy24h || row.vol24h || '0');
+    const change = open > 0 ? Number((((close - open) / open) * 100).toFixed(2)) : 0;
+    return { close, bid, ask, open, high, low, change, volume };
+  } catch {
+    return null;
+  }
+}
+
 async function fetchLiveOandaGoldQuote(): Promise<OandaGoldQuote | null> {
   const now = Date.now();
-  if (cachedOandaQuote && (now - cachedOandaQuote.timestamp < 3000)) {
+  if (cachedOandaQuote && (now - cachedOandaQuote.timestamp < 1500)) {
     return cachedOandaQuote.quote;
   }
 
+  // Primary: TradingView Scanner (OANDA:XAUUSD -> FOREXCOM:XAUUSD -> FX_IDC:XAUUSD)
   try {
     const response = await fetch('https://scanner.tradingview.com/cfd/scan', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        'Origin': 'https://www.tradingview.com',
+        'Referer': 'https://www.tradingview.com/',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
       },
       body: JSON.stringify({
-        symbols: { tickers: ['OANDA:XAUUSD'] },
+        symbols: { tickers: ['OANDA:XAUUSD', 'FOREXCOM:XAUUSD', 'FX_IDC:XAUUSD'] },
         columns: ['close', 'bid', 'ask', 'open', 'high', 'low', 'change', 'volume']
       }),
-      signal: AbortSignal.timeout(4000)
+      signal: AbortSignal.timeout(3500)
     });
 
     if (response.ok) {
       const data = await response.json();
-      const row = data?.data?.[0]?.d;
+      const rows = Array.isArray(data?.data) ? data.data : [];
+      const rowItem = rows.find((r: any) => r.s === 'OANDA:XAUUSD' && Array.isArray(r.d) && typeof r.d[0] === 'number')
+        || rows.find((r: any) => Array.isArray(r.d) && typeof r.d[0] === 'number');
+      const row = rowItem?.d;
       if (Array.isArray(row) && row.length >= 3 && typeof row[0] === 'number') {
         const quote: OandaGoldQuote = {
           close: Number(row[0].toFixed(2)),
@@ -233,7 +318,8 @@ async function fetchLiveOandaGoldQuote(): Promise<OandaGoldQuote | null> {
           high: Number((row[4] ?? row[0]).toFixed(2)),
           low: Number((row[5] ?? row[0]).toFixed(2)),
           change: Number((row[6] ?? 0).toFixed(2)),
-          volume: Number(row[7] ?? 401800)
+          volume: Number(row[7] ?? 401800),
+          source: rowItem?.s || 'OANDA:XAUUSD',
         };
         cachedOandaQuote = { quote, timestamp: now };
         return quote;
@@ -243,27 +329,28 @@ async function fetchLiveOandaGoldQuote(): Promise<OandaGoldQuote | null> {
     console.warn('Live OANDA TradingView fetch error:', (err as Error).message);
   }
 
-  // Backup 1: Kraken real PAXG/USD spot Gold
+  // Backup 1: Swissquote Institutional Spot XAU/USD BBO (only when actively ticking, skips 22:00-23:00 UTC daily rollover pause)
   try {
-    const kraken = await fetchKrakenTickers();
-    if (kraken.XAUUSD) {
-      const k = kraken.XAUUSD;
+    const sq = await fetchSwissquoteBbo('XAU', 'USD');
+    if (sq && sq.ts > 0 && Math.abs(now - sq.ts) < 120_000) {
+      const close = Number(sq.mid.toFixed(2));
       const quote: OandaGoldQuote = {
-        close: k.close,
-        bid: k.bid,
-        ask: k.ask,
-        open: k.open,
-        high: k.high,
-        low: k.low,
-        change: k.change,
-        volume: 125000,
+        close,
+        bid: Number(sq.bid.toFixed(2)),
+        ask: Number(sq.ask.toFixed(2)),
+        open: close,
+        high: close,
+        low: close,
+        change: cachedOandaQuote?.quote.change ?? 0,
+        volume: 320000,
+        source: 'Swissquote Spot XAU/USD',
       };
       cachedOandaQuote = { quote, timestamp: now };
       return quote;
     }
   } catch {}
 
-  // Backup 2: Binance Vision PAXGUSDT 24hr spot Gold
+  // Backup 2: Binance Vision PAXGUSDT 24/7 high-liquidity fine gold ($12M+ daily volume)
   try {
     const paxg = await fetchBinanceRestJson('/api/v3/ticker/24hr?symbol=PAXGUSDT', 3000);
     if (paxg && paxg.lastPrice) {
@@ -277,6 +364,48 @@ async function fetchLiveOandaGoldQuote(): Promise<OandaGoldQuote | null> {
         low: Number(parseFloat(paxg.lowPrice || paxg.lastPrice).toFixed(2)),
         change: Number(parseFloat(paxg.priceChangePercent || '0').toFixed(2)),
         volume: Number(parseFloat(paxg.volume || '100000')),
+        source: 'Binance Vision PAXGUSDT',
+      };
+      cachedOandaQuote = { quote, timestamp: now };
+      return quote;
+    }
+  } catch {}
+
+  // Backup 3: OKX XAUT-USDT 24/7 Tether Gold ($10M+ daily volume)
+  try {
+    const okxGold = await fetchOkxTicker('XAUT-USDT');
+    if (okxGold) {
+      const quote: OandaGoldQuote = {
+        close: Number(okxGold.close.toFixed(2)),
+        bid: Number(okxGold.bid.toFixed(2)),
+        ask: Number(okxGold.ask.toFixed(2)),
+        open: Number(okxGold.open.toFixed(2)),
+        high: Number(okxGold.high.toFixed(2)),
+        low: Number(okxGold.low.toFixed(2)),
+        change: okxGold.change,
+        volume: okxGold.volume,
+        source: 'OKX XAUT-USDT',
+      };
+      cachedOandaQuote = { quote, timestamp: now };
+      return quote;
+    }
+  } catch {}
+
+  // Backup 4: Kraken PAXG/USD (last resort)
+  try {
+    const kraken = await fetchKrakenTickers();
+    if (kraken.XAUUSD) {
+      const k = kraken.XAUUSD;
+      const quote: OandaGoldQuote = {
+        close: k.close,
+        bid: k.bid,
+        ask: k.ask,
+        open: k.open,
+        high: k.high,
+        low: k.low,
+        change: k.change,
+        volume: 125000,
+        source: 'Kraken PAXGUSD',
       };
       cachedOandaQuote = { quote, timestamp: now };
       return quote;
@@ -295,19 +424,20 @@ interface ForexQuote {
   high: number;
   low: number;
   change: number;
+  source?: string;
 }
 
 let cachedForexQuotes: { quotes: Record<string, ForexQuote>; timestamp: number } | null = null;
 
 async function fetchLiveTradingViewForex(): Promise<Record<string, ForexQuote>> {
   const now = Date.now();
-  if (cachedForexQuotes && (now - cachedForexQuotes.timestamp < 2500)) {
+  if (cachedForexQuotes && (now - cachedForexQuotes.timestamp < 1500)) {
     return cachedForexQuotes.quotes;
   }
 
   const result: Record<string, ForexQuote> = {
-    EURUSD: { symbol: 'EURUSD', close: 1.08815, bid: 1.0880, ask: 1.0883, open: 1.0882, high: 1.0910, low: 1.0850, change: -0.01 },
-    GBPUSD: { symbol: 'GBPUSD', close: 1.30368, bid: 1.3035, ask: 1.3039, open: 1.3040, high: 1.3070, low: 1.3005, change: -0.03 },
+    EURUSD: { symbol: 'EURUSD', close: 1.08846, bid: 1.08833, ask: 1.08860, open: 1.09331, high: 1.09401, low: 1.08615, change: -0.44 },
+    GBPUSD: { symbol: 'GBPUSD', close: 1.30412, bid: 1.30401, ask: 1.30424, open: 1.30953, high: 1.31064, low: 1.30132, change: -0.41 },
   };
 
   try {
@@ -315,10 +445,12 @@ async function fetchLiveTradingViewForex(): Promise<Record<string, ForexQuote>> 
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        'Origin': 'https://www.tradingview.com',
+        'Referer': 'https://www.tradingview.com/',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
       },
       body: JSON.stringify({
-        symbols: { tickers: ['FX:EURUSD', 'FX:GBPUSD'] },
+        symbols: { tickers: ['OANDA:EURUSD', 'OANDA:GBPUSD', 'FX:EURUSD', 'FX:GBPUSD'] },
         columns: ['close', 'bid', 'ask', 'open', 'high', 'low', 'change']
       }),
       signal: AbortSignal.timeout(3500)
@@ -326,13 +458,15 @@ async function fetchLiveTradingViewForex(): Promise<Record<string, ForexQuote>> 
 
     if (response.ok) {
       const data = await response.json();
-      if (Array.isArray(data?.data)) {
+      if (Array.isArray(data?.data) && data.data.length > 0) {
+        let gotAny = false;
         for (const item of data.data) {
-          const s = item.s;
+          const s = String(item.s || '');
           const d = item.d;
           if (Array.isArray(d) && typeof d[0] === 'number') {
             const sym = s.includes('EURUSD') ? 'EURUSD' : s.includes('GBPUSD') ? 'GBPUSD' : null;
-            if (sym) {
+            if (sym && (!result[sym]?.source || s.startsWith('OANDA:'))) {
+              gotAny = true;
               result[sym] = {
                 symbol: sym,
                 close: Number(d[0].toFixed(5)),
@@ -341,61 +475,90 @@ async function fetchLiveTradingViewForex(): Promise<Record<string, ForexQuote>> 
                 open: Number((d[3] ?? d[0]).toFixed(5)),
                 high: Number((d[4] ?? d[0] + 0.003).toFixed(5)),
                 low: Number((d[5] ?? d[0] - 0.003).toFixed(5)),
-                change: Number((d[6] ?? -0.2).toFixed(2)),
+                change: Number((d[6] ?? 0).toFixed(2)),
+                source: s,
               };
             }
           }
         }
-        cachedForexQuotes = { quotes: result, timestamp: now };
-        return result;
+        if (gotAny) {
+          cachedForexQuotes = { quotes: result, timestamp: now };
+          return result;
+        }
       }
     }
   } catch {
-    // Fall through to Kraken/Binance Vision backups
+    // Fall through to Swissquote / Kraken backups
   }
 
-  // Backup 1: Kraken live spot EURUSD & GBPUSD
+  // Backup 1: Swissquote Institutional Spot EUR/USD & GBP/USD + Kraken 24h change/high/low metadata
   try {
-    const kraken = await fetchKrakenTickers();
-    if (kraken.EURUSD || kraken.GBPUSD) {
-      if (kraken.EURUSD) result.EURUSD = { symbol: 'EURUSD', ...kraken.EURUSD };
-      if (kraken.GBPUSD) result.GBPUSD = { symbol: 'GBPUSD', ...kraken.GBPUSD };
+    const [sqEur, sqGbp, kraken] = await Promise.all([
+      fetchSwissquoteBbo('EUR', 'USD'),
+      fetchSwissquoteBbo('GBP', 'USD'),
+      fetchKrakenTickers(),
+    ]);
+    let gotLive = false;
+    if (sqEur && sqEur.ts > 0 && Math.abs(now - sqEur.ts) < 180_000) {
+      const kEur = kraken.EURUSD;
+      result.EURUSD = {
+        symbol: 'EURUSD',
+        close: Number(sqEur.mid.toFixed(5)),
+        bid: Number(sqEur.bid.toFixed(5)),
+        ask: Number(sqEur.ask.toFixed(5)),
+        open: kEur?.open ?? Number(sqEur.mid.toFixed(5)),
+        high: kEur?.high ?? Number(sqEur.mid.toFixed(5)),
+        low: kEur?.low ?? Number(sqEur.mid.toFixed(5)),
+        change: kEur?.change ?? 0,
+        source: 'Swissquote Spot EUR/USD',
+      };
+      gotLive = true;
+    } else if (kraken.EURUSD) {
+      result.EURUSD = { symbol: 'EURUSD', ...kraken.EURUSD, source: 'Kraken EURUSD' };
+      gotLive = true;
+    }
+
+    if (sqGbp && sqGbp.ts > 0 && Math.abs(now - sqGbp.ts) < 180_000) {
+      const kGbp = kraken.GBPUSD;
+      result.GBPUSD = {
+        symbol: 'GBPUSD',
+        close: Number(sqGbp.mid.toFixed(5)),
+        bid: Number(sqGbp.bid.toFixed(5)),
+        ask: Number(sqGbp.ask.toFixed(5)),
+        open: kGbp?.open ?? Number(sqGbp.mid.toFixed(5)),
+        high: kGbp?.high ?? Number(sqGbp.mid.toFixed(5)),
+        low: kGbp?.low ?? Number(sqGbp.mid.toFixed(5)),
+        change: kGbp?.change ?? 0,
+        source: 'Swissquote Spot GBP/USD',
+      };
+      gotLive = true;
+    } else if (kraken.GBPUSD) {
+      result.GBPUSD = { symbol: 'GBPUSD', ...kraken.GBPUSD, source: 'Kraken GBPUSD' };
+      gotLive = true;
+    }
+
+    if (gotLive) {
       cachedForexQuotes = { quotes: result, timestamp: now };
       return result;
     }
   } catch {}
 
-  // Backup 2: Binance Vision EURUSDT & GBPUSDT spot
+  // Backup 2: Binance Vision EURUSDT ONLY (GBPUSDT on Binance is frozen/delisted at 1.18)
   try {
-    const bData = await fetchBinanceRestJson('/api/v3/ticker/24hr?symbols=%5B%22EURUSDT%22,%22GBPUSDT%22%5D', 2500);
-    if (Array.isArray(bData)) {
-      bData.forEach(item => {
-        if (item.symbol === 'EURUSDT') {
-          const price = parseFloat(item.lastPrice);
-          result.EURUSD = {
-            symbol: 'EURUSD',
-            close: Number(price.toFixed(5)),
-            bid: Number((parseFloat(item.bidPrice || item.lastPrice) - 0.0001).toFixed(5)),
-            ask: Number((parseFloat(item.askPrice || item.lastPrice) + 0.0001).toFixed(5)),
-            open: Number(parseFloat(item.openPrice).toFixed(5)),
-            high: Number(parseFloat(item.highPrice).toFixed(5)),
-            low: Number(parseFloat(item.lowPrice).toFixed(5)),
-            change: Number(parseFloat(item.priceChangePercent).toFixed(2)),
-          };
-        } else if (item.symbol === 'GBPUSDT') {
-          const price = parseFloat(item.lastPrice);
-          result.GBPUSD = {
-            symbol: 'GBPUSD',
-            close: Number(price.toFixed(5)),
-            bid: Number((parseFloat(item.bidPrice || item.lastPrice) - 0.0001).toFixed(5)),
-            ask: Number((parseFloat(item.askPrice || item.lastPrice) + 0.0001).toFixed(5)),
-            open: Number(parseFloat(item.openPrice).toFixed(5)),
-            high: Number(parseFloat(item.highPrice).toFixed(5)),
-            low: Number(parseFloat(item.lowPrice).toFixed(5)),
-            change: Number(parseFloat(item.priceChangePercent).toFixed(2)),
-          };
-        }
-      });
+    const eurItem = await fetchBinanceRestJson('/api/v3/ticker/24hr?symbol=EURUSDT', 2500);
+    if (eurItem && eurItem.lastPrice) {
+      const price = parseFloat(eurItem.lastPrice);
+      result.EURUSD = {
+        symbol: 'EURUSD',
+        close: Number(price.toFixed(5)),
+        bid: Number((parseFloat(eurItem.bidPrice || eurItem.lastPrice) - 0.0001).toFixed(5)),
+        ask: Number((parseFloat(eurItem.askPrice || eurItem.lastPrice) + 0.0001).toFixed(5)),
+        open: Number(parseFloat(eurItem.openPrice).toFixed(5)),
+        high: Number(parseFloat(eurItem.highPrice).toFixed(5)),
+        low: Number(parseFloat(eurItem.lowPrice).toFixed(5)),
+        change: Number(parseFloat(eurItem.priceChangePercent).toFixed(2)),
+        source: 'Binance Vision EURUSDT',
+      };
       cachedForexQuotes = { quotes: result, timestamp: now };
       return result;
     }
@@ -406,16 +569,16 @@ async function fetchLiveTradingViewForex(): Promise<Record<string, ForexQuote>> 
 
 // Fallback synthetic candle generator for extreme reliability
 function generateRealisticKlines(symbol: string, count: number = 100, customBasePrice?: number, interval: string = '1m') {
-  let basePrice = customBasePrice || 4152.0; // Current Live Gold Spot
-  if (symbol.includes('BTC')) basePrice = customBasePrice || 84025.0;
-  else if (symbol.includes('ETH')) basePrice = customBasePrice || 2712.0;
-  else if (symbol.includes('SOL')) basePrice = customBasePrice || 119.4;
-  else if (symbol.includes('BNB')) basePrice = customBasePrice || 763.5;
-  else if (symbol.includes('XRP')) basePrice = customBasePrice || 1.504;
-  else if (symbol.includes('DOGE')) basePrice = customBasePrice || 0.185;
-  else if (symbol.includes('EUR')) basePrice = customBasePrice || 1.1242;
-  else if (symbol.includes('GBP')) basePrice = customBasePrice || 1.3195;
-  else if (symbol.includes('XAU') || symbol.includes('GOLD')) basePrice = customBasePrice || 4152.0;
+  let basePrice = customBasePrice || 3624.0; // Current Live Gold Spot
+  if (symbol.includes('BTC')) basePrice = customBasePrice || 58930.0;
+  else if (symbol.includes('ETH')) basePrice = customBasePrice || 1654.0;
+  else if (symbol.includes('SOL')) basePrice = customBasePrice || 71.8;
+  else if (symbol.includes('BNB')) basePrice = customBasePrice || 552.7;
+  else if (symbol.includes('XRP')) basePrice = customBasePrice || 0.94;
+  else if (symbol.includes('DOGE')) basePrice = customBasePrice || 0.14;
+  else if (symbol.includes('EUR')) basePrice = customBasePrice || 1.0884;
+  else if (symbol.includes('GBP')) basePrice = customBasePrice || 1.3041;
+  else if (symbol.includes('XAU') || symbol.includes('GOLD')) basePrice = customBasePrice || 3624.0;
 
   const intervalMsMap: Record<string, number> = {
     '1m': 60 * 1000,
@@ -461,6 +624,7 @@ async function fetchMarketKlines(
 ): Promise<{
   success: boolean;
   source: string;
+  priceSource?: string;
   broker?: string;
   category?: string;
   interval: string;
@@ -474,20 +638,22 @@ async function fetchMarketKlines(
   const limit = Math.min(Math.max(Number(rawLimit) || 100, 30), 200);
   const interval = (rawInterval || '1m').toLowerCase();
 
-  // If Gold (XAUUSD), use real exchange-grade gold klines (PAXGUSDT fine gold) calibrated to OANDA spot
+  // If Gold (XAUUSD), use real exchange-grade gold klines (PAXGUSDT / XAUT-USDT) calibrated to live spot Gold quote
   if (reqSymbol === 'XAUUSD' || reqSymbol.includes('GOLD')) {
     const oandaQuote = await fetchLiveOandaGoldQuote();
-    const fallbackTarget = oandaQuote ? oandaQuote.close : 3626.75;
+    const fallbackTarget = oandaQuote ? oandaQuote.close : 3624.08;
 
     try {
       const binanceInterval = interval === '1h' ? '1h' : interval === '4h' ? '4h' : interval === '1d' ? '1d' : interval;
+      let rawCandles: Candle[] = [];
+
       const data = await fetchBinanceRestJson(
         `/api/v3/klines?symbol=PAXGUSDT&interval=${binanceInterval}&limit=${limit}`,
         3500
       );
 
       if (Array.isArray(data) && data.length > 0) {
-        const rawCandles = data.map((k: (string | number)[]) => ({
+        rawCandles = data.map((k: (string | number)[]) => ({
           time: Number(k[0]),
           open: parseFloat(k[1] as string),
           high: parseFloat(k[2] as string),
@@ -495,7 +661,32 @@ async function fetchMarketKlines(
           close: parseFloat(k[4] as string),
           volume: parseFloat(k[5] as string),
         }));
+      } else {
+        // Fallback klines from OKX XAUT-USDT
+        const okxBar = interval === '1h' ? '1H' : interval === '4h' ? '4H' : interval === '1d' ? '1D' : interval;
+        const okxRes = await fetch(
+          `https://www.okx.com/api/v5/market/candles?instId=XAUT-USDT&bar=${okxBar}&limit=${limit}`,
+          { headers: { 'User-Agent': 'PrecisionScalpAI/1.0' }, signal: AbortSignal.timeout(3500) }
+        );
+        if (okxRes.ok) {
+          const okxJson = await okxRes.json();
+          if (Array.isArray(okxJson?.data) && okxJson.data.length > 0) {
+            rawCandles = okxJson.data
+              .slice()
+              .reverse()
+              .map((k: string[]) => ({
+                time: Number(k[0]),
+                open: parseFloat(k[1]),
+                high: parseFloat(k[2]),
+                low: parseFloat(k[3]),
+                close: parseFloat(k[4]),
+                volume: parseFloat(k[5]),
+              }));
+          }
+        }
+      }
 
+      if (rawCandles.length > 0) {
         const lastRawClose = rawCandles[rawCandles.length - 1].close;
         const targetPrice = oandaQuote ? oandaQuote.close : lastRawClose;
         const delta = targetPrice - lastRawClose;
@@ -517,6 +708,7 @@ async function fetchMarketKlines(
         return {
           success: true,
           source: 'oanda_calibrated_gold',
+          priceSource: oandaQuote?.source || 'PAXGUSDT',
           broker: 'OANDA',
           interval,
           candles: calibratedCandles,
@@ -534,6 +726,7 @@ async function fetchMarketKlines(
     return {
       success: true,
       source: 'oanda_direct_live',
+      priceSource: oandaQuote?.source || 'fallback',
       broker: 'OANDA',
       interval,
       candles: fallbackCandles,
@@ -543,29 +736,66 @@ async function fetchMarketKlines(
     };
   }
 
-  // If Forex: EURUSD or GBPUSD
+  // If Forex: EURUSD or GBPUSD (use live Kraken FX OHLC first, never dead Binance GBPUSDT)
   if (reqSymbol === 'EURUSD' || reqSymbol === 'GBPUSD') {
     const forexQuotes = await fetchLiveTradingViewForex();
     const forexQuote = forexQuotes[reqSymbol];
-    const binanceForexSymbol = reqSymbol === 'EURUSD' ? 'EURUSDT' : 'GBPUSDT';
 
     try {
-      const binanceInterval = interval === '1h' ? '1h' : interval === '4h' ? '4h' : interval === '1d' ? '1d' : interval;
-      const data = await fetchBinanceRestJson(
-        `/api/v3/klines?symbol=${binanceForexSymbol}&interval=${binanceInterval}&limit=${limit}`,
-        3500
-      );
+      const krakenIntervalMap: Record<string, number> = {
+        '1m': 1,
+        '5m': 5,
+        '15m': 15,
+        '30m': 30,
+        '1h': 60,
+        '4h': 240,
+        '1d': 1440,
+      };
+      const kInterval = krakenIntervalMap[interval] || 1;
+      let rawCandles: Candle[] = [];
 
-      if (Array.isArray(data) && data.length > 0) {
-        const rawCandles = data.map((k: (string | number)[]) => ({
-          time: Number(k[0]),
-          open: parseFloat(k[1] as string),
-          high: parseFloat(k[2] as string),
-          low: parseFloat(k[3] as string),
-          close: parseFloat(k[4] as string),
-          volume: parseFloat(k[5] as string),
-        }));
+      try {
+        const kRes = await fetch(
+          `https://api.kraken.com/0/public/OHLC?pair=${reqSymbol}&interval=${kInterval}`,
+          { headers: { 'User-Agent': 'PrecisionScalpAI/1.0' }, signal: AbortSignal.timeout(3500) }
+        );
+        if (kRes.ok) {
+          const kJson = await kRes.json();
+          const resultObj = kJson?.result || {};
+          const rowsKey = Object.keys(resultObj).find(k => k !== 'last' && Array.isArray(resultObj[k]));
+          if (rowsKey && Array.isArray(resultObj[rowsKey]) && resultObj[rowsKey].length > 0) {
+            const sliceRows = resultObj[rowsKey].slice(-limit);
+            rawCandles = sliceRows.map((k: (string | number)[]) => ({
+              time: Number(k[0]) * 1000,
+              open: parseFloat(k[1] as string),
+              high: parseFloat(k[2] as string),
+              low: parseFloat(k[3] as string),
+              close: parseFloat(k[4] as string),
+              volume: parseFloat(k[6] as string),
+            }));
+          }
+        }
+      } catch {}
 
+      if (rawCandles.length === 0 && reqSymbol === 'EURUSD') {
+        const binanceInterval = interval === '1h' ? '1h' : interval === '4h' ? '4h' : interval === '1d' ? '1d' : interval;
+        const data = await fetchBinanceRestJson(
+          `/api/v3/klines?symbol=EURUSDT&interval=${binanceInterval}&limit=${limit}`,
+          3500
+        );
+        if (Array.isArray(data) && data.length > 0) {
+          rawCandles = data.map((k: (string | number)[]) => ({
+            time: Number(k[0]),
+            open: parseFloat(k[1] as string),
+            high: parseFloat(k[2] as string),
+            low: parseFloat(k[3] as string),
+            close: parseFloat(k[4] as string),
+            volume: parseFloat(k[5] as string),
+          }));
+        }
+      }
+
+      if (rawCandles.length > 0) {
         const lastRawClose = rawCandles[rawCandles.length - 1].close;
         const targetPrice = forexQuote ? forexQuote.close : lastRawClose;
         const delta = targetPrice - lastRawClose;
@@ -587,6 +817,7 @@ async function fetchMarketKlines(
         return {
           success: true,
           source: 'forex_live',
+          priceSource: forexQuote?.source || 'Kraken OHLC',
           category: 'FOREX',
           broker: 'TradingView Forex ECN',
           interval,
@@ -601,11 +832,12 @@ async function fetchMarketKlines(
       console.warn('Forex klines fetch failed:', (err as Error).message);
     }
 
-    const fallbackTarget = forexQuote ? forexQuote.close : (reqSymbol === 'EURUSD' ? 1.08815 : 1.30368);
+    const fallbackTarget = forexQuote ? forexQuote.close : (reqSymbol === 'EURUSD' ? 1.08846 : 1.30412);
     const fallbackCandles = generateRealisticKlines(reqSymbol, limit, fallbackTarget, interval);
     return {
       success: true,
       source: 'forex_synthetic_live',
+      priceSource: forexQuote?.source || 'fallback',
       category: 'FOREX',
       broker: 'TradingView Forex ECN',
       interval,
@@ -663,20 +895,20 @@ app.get('/api/market/pairs', async (req, res) => {
   }
 
   const pairs = [
-    { symbol: 'XAUUSD', displayName: 'Gold Spot (OANDA / TradingView)', baseAsset: 'XAU', quoteAsset: 'USD', price: 4152.0, change24h: 0.85, high24h: 4165.0, low24h: 4125.0, volume24h: 2850000000, precision: 2, category: 'COMMODITY' as const },
-    { symbol: 'EURUSD', displayName: 'یورو / دلار (EUR/USD)', baseAsset: 'EUR', quoteAsset: 'USD', price: 1.1242, change24h: -0.78, high24h: 1.1285, low24h: 1.1220, volume24h: 6850000000, precision: 5, category: 'FOREX' as const },
-    { symbol: 'GBPUSD', displayName: 'پوند / دلار (GBP/USD)', baseAsset: 'GBP', quoteAsset: 'USD', price: 1.3195, change24h: -0.48, high24h: 1.3240, low24h: 1.3180, volume24h: 5200000000, precision: 5, category: 'FOREX' as const },
-    { symbol: 'BTCUSDT', displayName: 'Bitcoin', baseAsset: 'BTC', quoteAsset: 'USDT', price: 84025.0, change24h: 1.35, high24h: 84400, low24h: 82500, volume24h: 3840000000, precision: 2, category: 'CRYPTO' as const },
-    { symbol: 'ETHUSDT', displayName: 'Ethereum', baseAsset: 'ETH', quoteAsset: 'USDT', price: 2712.0, change24h: 2.10, high24h: 2735, low24h: 2650, volume24h: 1920000000, precision: 2, category: 'CRYPTO' as const },
-    { symbol: 'SOLUSDT', displayName: 'Solana', baseAsset: 'SOL', quoteAsset: 'USDT', price: 119.4, change24h: 0.70, high24h: 120.7, low24h: 116.3, volume24h: 1240000000, precision: 2, category: 'CRYPTO' as const },
-    { symbol: 'BNBUSDT', displayName: 'BNB', baseAsset: 'BNB', quoteAsset: 'USDT', price: 763.5, change24h: 0.22, high24h: 773.5, low24h: 753.8, volume24h: 420000000, precision: 2, category: 'CRYPTO' as const },
-    { symbol: 'XRPUSDT', displayName: 'XRP', baseAsset: 'XRP', quoteAsset: 'USDT', price: 1.504, change24h: 0.93, high24h: 1.532, low24h: 1.466, volume24h: 980000000, precision: 4, category: 'CRYPTO' as const },
+    { symbol: 'XAUUSD', displayName: 'Gold Spot (OANDA / TradingView)', baseAsset: 'XAU', quoteAsset: 'USD', price: 3624.08, change24h: -0.75, high24h: 3696.27, low24h: 3592.78, volume24h: 2850000000, precision: 2, category: 'COMMODITY' as const },
+    { symbol: 'EURUSD', displayName: 'یورو / دلار (EUR/USD)', baseAsset: 'EUR', quoteAsset: 'USD', price: 1.08846, change24h: -0.44, high24h: 1.09401, low24h: 1.08615, volume24h: 6850000000, precision: 5, category: 'FOREX' as const },
+    { symbol: 'GBPUSD', displayName: 'پوند / دلار (GBP/USD)', baseAsset: 'GBP', quoteAsset: 'USD', price: 1.30412, change24h: -0.41, high24h: 1.31064, low24h: 1.30132, volume24h: 5200000000, precision: 5, category: 'FOREX' as const },
+    { symbol: 'BTCUSDT', displayName: 'Bitcoin', baseAsset: 'BTC', quoteAsset: 'USDT', price: 58930.0, change24h: -0.92, high24h: 60652.0, low24h: 57873.0, volume24h: 3840000000, precision: 2, category: 'CRYPTO' as const },
+    { symbol: 'ETHUSDT', displayName: 'Ethereum', baseAsset: 'ETH', quoteAsset: 'USDT', price: 1654.2, change24h: 0.82, high24h: 1691.3, low24h: 1618.2, volume24h: 1920000000, precision: 2, category: 'CRYPTO' as const },
+    { symbol: 'SOLUSDT', displayName: 'Solana', baseAsset: 'SOL', quoteAsset: 'USDT', price: 71.78, change24h: 1.88, high24h: 72.48, low24h: 69.74, volume24h: 1240000000, precision: 2, category: 'CRYPTO' as const },
+    { symbol: 'BNBUSDT', displayName: 'BNB', baseAsset: 'BNB', quoteAsset: 'USDT', price: 552.7, change24h: 0.51, high24h: 561.25, low24h: 544.5, volume24h: 420000000, precision: 2, category: 'CRYPTO' as const },
+    { symbol: 'XRPUSDT', displayName: 'XRP', baseAsset: 'XRP', quoteAsset: 'USDT', price: 0.94, change24h: 1.05, high24h: 0.9502, low24h: 0.9215, volume24h: 980000000, precision: 4, category: 'CRYPTO' as const },
   ];
 
-  // 1. Fast targeted Binance Vision / Mirror 24h ticker + Kraken fallback for exact crypto prices & PAXG Gold
+  // 1. Fast targeted Binance Vision / Mirror 24h ticker + Kraken fallback (never use frozen Binance GBPUSDT!)
   try {
     const tickerData = await fetchBinanceRestJson(
-      '/api/v3/ticker/24hr?symbols=%5B%22BTCUSDT%22,%22ETHUSDT%22,%22SOLUSDT%22,%22BNBUSDT%22,%22XRPUSDT%22,%22PAXGUSDT%22,%22EURUSDT%22,%22GBPUSDT%22%5D',
+      '/api/v3/ticker/24hr?symbols=%5B%22BTCUSDT%22,%22ETHUSDT%22,%22SOLUSDT%22,%22BNBUSDT%22,%22XRPUSDT%22,%22PAXGUSDT%22,%22EURUSDT%22%5D',
       3000
     );
     if (Array.isArray(tickerData)) {
@@ -684,8 +916,8 @@ app.get('/api/market/pairs', async (req, res) => {
       tickerData.forEach(t => tickerMap.set(t.symbol, t));
 
       pairs.forEach((p, idx) => {
-        if (idx === 0) return; // Gold is handled separately below
-        const binanceKey = p.symbol === 'EURUSD' ? 'EURUSDT' : p.symbol === 'GBPUSD' ? 'GBPUSDT' : p.symbol;
+        if (idx === 0 || p.symbol === 'GBPUSD') return; // Gold & GBP handled via institutional spot feeds below
+        const binanceKey = p.symbol === 'EURUSD' ? 'EURUSDT' : p.symbol;
         const match = tickerMap.get(binanceKey);
         if (match) {
           p.price = parseFloat(match.lastPrice);
@@ -718,7 +950,7 @@ app.get('/api/market/pairs', async (req, res) => {
     console.warn('Targeted ticker failed:', (err as Error).message);
   }
 
-  // 2. Prioritize live TradingView / Kraken Forex quote for EURUSD & GBPUSD
+  // 2. Prioritize live TradingView / Swissquote / Kraken Forex quote for EURUSD & GBPUSD
   try {
     const forexQuotes = await fetchLiveTradingViewForex();
     if (forexQuotes.EURUSD) {
@@ -743,14 +975,14 @@ app.get('/api/market/pairs', async (req, res) => {
     console.warn('Forex pairs enrichment failed:', (err as Error).message);
   }
 
-  // 3. Prioritize live OANDA CFD quote for Gold (XAUUSD)
+  // 3. Prioritize live Spot quote for Gold (XAUUSD: TradingView OANDA -> Swissquote -> Binance Vision PAXG -> OKX XAUT)
   try {
     const oandaQuote = await fetchLiveOandaGoldQuote();
     if (oandaQuote) {
       pairs[0].price = oandaQuote.close;
-      pairs[0].change24h = oandaQuote.change;
-      pairs[0].high24h = oandaQuote.high;
-      pairs[0].low24h = oandaQuote.low;
+      if (oandaQuote.change) pairs[0].change24h = oandaQuote.change;
+      if (oandaQuote.high > oandaQuote.close) pairs[0].high24h = oandaQuote.high;
+      if (oandaQuote.low < oandaQuote.close && oandaQuote.low > 0) pairs[0].low24h = oandaQuote.low;
     }
   } catch (err) {
     console.warn('OANDA pairs enrichment failed:', (err as Error).message);
@@ -760,7 +992,7 @@ app.get('/api/market/pairs', async (req, res) => {
   res.json({ success: true, pairs, serverTime: now });
 });
 
-let cachedCryptoSnap: { prices: Record<string, number>; timestamp: number } | null = null;
+let cachedCryptoSnap: { prices: Record<string, number>; changes: Record<string, number>; highs: Record<string, number>; lows: Record<string, number>; timestamp: number; source: string } | null = null;
 
 // Reusable live price snapshot helper (shared by /api/market/live-prices and 24/7 TP/SL tracker)
 async function getLiveMarketPriceSnapshot(refreshCryptoIfStale = false) {
@@ -769,42 +1001,65 @@ async function getLiveMarketPriceSnapshot(refreshCryptoIfStale = false) {
     fetchLiveTradingViewForex(),
   ]);
 
-  let btcPrice = cachedCryptoSnap?.prices.BTCUSDT || cachedPairsResponse?.pairs.find(p => p.symbol === 'BTCUSDT')?.price || 59260.0;
-  let ethPrice = cachedCryptoSnap?.prices.ETHUSDT || cachedPairsResponse?.pairs.find(p => p.symbol === 'ETHUSDT')?.price || 2712.0;
-  let solPrice = cachedCryptoSnap?.prices.SOLUSDT || cachedPairsResponse?.pairs.find(p => p.symbol === 'SOLUSDT')?.price || 119.4;
-  let bnbPrice = cachedCryptoSnap?.prices.BNBUSDT || cachedPairsResponse?.pairs.find(p => p.symbol === 'BNBUSDT')?.price || 763.5;
-  let xrpPrice = cachedCryptoSnap?.prices.XRPUSDT || cachedPairsResponse?.pairs.find(p => p.symbol === 'XRPUSDT')?.price || 1.504;
+  let btcPrice = cachedCryptoSnap?.prices.BTCUSDT || cachedPairsResponse?.pairs.find(p => p.symbol === 'BTCUSDT')?.price || 58930.0;
+  let ethPrice = cachedCryptoSnap?.prices.ETHUSDT || cachedPairsResponse?.pairs.find(p => p.symbol === 'ETHUSDT')?.price || 1654.2;
+  let solPrice = cachedCryptoSnap?.prices.SOLUSDT || cachedPairsResponse?.pairs.find(p => p.symbol === 'SOLUSDT')?.price || 71.78;
+  let bnbPrice = cachedCryptoSnap?.prices.BNBUSDT || cachedPairsResponse?.pairs.find(p => p.symbol === 'BNBUSDT')?.price || 552.7;
+  let xrpPrice = cachedCryptoSnap?.prices.XRPUSDT || cachedPairsResponse?.pairs.find(p => p.symbol === 'XRPUSDT')?.price || 0.94;
+  let changes = cachedCryptoSnap?.changes || { BTCUSDT: -0.92, ETHUSDT: 0.82, SOLUSDT: 1.88, BNBUSDT: 0.51, XRPUSDT: 1.05 };
+  let highs = cachedCryptoSnap?.highs || { BTCUSDT: 60652, ETHUSDT: 1691, SOLUSDT: 72.5, BNBUSDT: 561, XRPUSDT: 0.95 };
+  let lows = cachedCryptoSnap?.lows || { BTCUSDT: 57873, ETHUSDT: 1618, SOLUSDT: 69.7, BNBUSDT: 544.5, XRPUSDT: 0.92 };
+  let cryptoSource = cachedCryptoSnap?.source || 'cache';
 
-  const isStale = !cachedCryptoSnap || (Date.now() - cachedCryptoSnap.timestamp > 4000);
+  const isStale = !cachedCryptoSnap || (Date.now() - cachedCryptoSnap.timestamp > 1500);
   if (refreshCryptoIfStale && isStale) {
     try {
       const list = await fetchBinanceRestJson(
-        '/api/v3/ticker/price?symbols=%5B%22BTCUSDT%22,%22ETHUSDT%22,%22SOLUSDT%22,%22BNBUSDT%22,%22XRPUSDT%22%5D',
+        '/api/v3/ticker/24hr?symbols=%5B%22BTCUSDT%22,%22ETHUSDT%22,%22SOLUSDT%22,%22BNBUSDT%22,%22XRPUSDT%22%5D',
         2800
       );
       if (Array.isArray(list) && list.length > 0) {
+        const nextChanges: Record<string, number> = { ...changes };
+        const nextHighs: Record<string, number> = { ...highs };
+        const nextLows: Record<string, number> = { ...lows };
         for (const item of list) {
-          const p = parseFloat(item.price);
+          const p = parseFloat(item.lastPrice || item.price);
           if (!Number.isFinite(p)) continue;
           if (item.symbol === 'BTCUSDT') btcPrice = p;
           if (item.symbol === 'ETHUSDT') ethPrice = p;
           if (item.symbol === 'SOLUSDT') solPrice = p;
           if (item.symbol === 'BNBUSDT') bnbPrice = p;
           if (item.symbol === 'XRPUSDT') xrpPrice = p;
+          if (item.priceChangePercent) nextChanges[item.symbol] = parseFloat(item.priceChangePercent);
+          if (item.highPrice) nextHighs[item.symbol] = parseFloat(item.highPrice);
+          if (item.lowPrice) nextLows[item.symbol] = parseFloat(item.lowPrice);
         }
+        changes = nextChanges;
+        highs = nextHighs;
+        lows = nextLows;
+        cryptoSource = 'Binance Vision';
         cachedCryptoSnap = {
           prices: { BTCUSDT: btcPrice, ETHUSDT: ethPrice, SOLUSDT: solPrice, BNBUSDT: bnbPrice, XRPUSDT: xrpPrice },
+          changes,
+          highs,
+          lows,
           timestamp: Date.now(),
+          source: cryptoSource,
         };
       } else {
         const kraken = await fetchKrakenTickers();
-        if (kraken.BTCUSDT) btcPrice = kraken.BTCUSDT.close;
-        if (kraken.ETHUSDT) ethPrice = kraken.ETHUSDT.close;
-        if (kraken.SOLUSDT) solPrice = kraken.SOLUSDT.close;
-        if (kraken.XRPUSDT) xrpPrice = kraken.XRPUSDT.close;
+        if (kraken.BTCUSDT) { btcPrice = kraken.BTCUSDT.close; changes.BTCUSDT = kraken.BTCUSDT.change; highs.BTCUSDT = kraken.BTCUSDT.high; lows.BTCUSDT = kraken.BTCUSDT.low; }
+        if (kraken.ETHUSDT) { ethPrice = kraken.ETHUSDT.close; changes.ETHUSDT = kraken.ETHUSDT.change; highs.ETHUSDT = kraken.ETHUSDT.high; lows.ETHUSDT = kraken.ETHUSDT.low; }
+        if (kraken.SOLUSDT) { solPrice = kraken.SOLUSDT.close; changes.SOLUSDT = kraken.SOLUSDT.change; highs.SOLUSDT = kraken.SOLUSDT.high; lows.SOLUSDT = kraken.SOLUSDT.low; }
+        if (kraken.XRPUSDT) { xrpPrice = kraken.XRPUSDT.close; changes.XRPUSDT = kraken.XRPUSDT.change; highs.XRPUSDT = kraken.XRPUSDT.high; lows.XRPUSDT = kraken.XRPUSDT.low; }
+        cryptoSource = 'Kraken';
         cachedCryptoSnap = {
           prices: { BTCUSDT: btcPrice, ETHUSDT: ethPrice, SOLUSDT: solPrice, BNBUSDT: bnbPrice, XRPUSDT: xrpPrice },
+          changes,
+          highs,
+          lows,
           timestamp: Date.now(),
+          source: cryptoSource,
         };
       }
     } catch {
@@ -812,9 +1067,9 @@ async function getLiveMarketPriceSnapshot(refreshCryptoIfStale = false) {
     }
   }
 
-  const goldPrice = oandaQuote ? oandaQuote.close : (cachedPairsResponse?.pairs[0]?.price || 3626.75);
-  const eurPrice = forexQuotes.EURUSD ? forexQuotes.EURUSD.close : (cachedPairsResponse?.pairs.find(p => p.symbol === 'EURUSD')?.price || 1.08815);
-  const gbpPrice = forexQuotes.GBPUSD ? forexQuotes.GBPUSD.close : (cachedPairsResponse?.pairs.find(p => p.symbol === 'GBPUSD')?.price || 1.30368);
+  const goldPrice = oandaQuote ? oandaQuote.close : (cachedPairsResponse?.pairs[0]?.price || 3624.08);
+  const eurPrice = forexQuotes.EURUSD ? forexQuotes.EURUSD.close : (cachedPairsResponse?.pairs.find(p => p.symbol === 'EURUSD')?.price || 1.08846);
+  const gbpPrice = forexQuotes.GBPUSD ? forexQuotes.GBPUSD.close : (cachedPairsResponse?.pairs.find(p => p.symbol === 'GBPUSD')?.price || 1.30412);
 
   const priceMap: Record<string, number> = {
     XAUUSD: goldPrice,
@@ -827,18 +1082,42 @@ async function getLiveMarketPriceSnapshot(refreshCryptoIfStale = false) {
     XRPUSDT: xrpPrice,
   };
 
-  return { priceMap, oandaQuote, forexQuotes };
+  return { priceMap, oandaQuote, forexQuotes, changes, highs, lows, cryptoSource };
 }
 
 // Fast Live Prices Endpoint for near real-time polling
 app.get('/api/market/live-prices', async (req, res) => {
   try {
-    const { priceMap, oandaQuote, forexQuotes } = await getLiveMarketPriceSnapshot(true);
+    const { priceMap, oandaQuote, forexQuotes, changes, highs, lows, cryptoSource } = await getLiveMarketPriceSnapshot(true);
 
     res.json({
       success: true,
       timestamp: Date.now(),
       prices: priceMap,
+      changes: {
+        ...changes,
+        XAUUSD: oandaQuote?.change,
+        EURUSD: forexQuotes.EURUSD?.change,
+        GBPUSD: forexQuotes.GBPUSD?.change,
+      },
+      highs: {
+        ...highs,
+        XAUUSD: oandaQuote?.high,
+        EURUSD: forexQuotes.EURUSD?.high,
+        GBPUSD: forexQuotes.GBPUSD?.high,
+      },
+      lows: {
+        ...lows,
+        XAUUSD: oandaQuote?.low,
+        EURUSD: forexQuotes.EURUSD?.low,
+        GBPUSD: forexQuotes.GBPUSD?.low,
+      },
+      sources: {
+        XAUUSD: oandaQuote?.source || 'fallback',
+        EURUSD: forexQuotes.EURUSD?.source || 'fallback',
+        GBPUSD: forexQuotes.GBPUSD?.source || 'fallback',
+        CRYPTO: cryptoSource,
+      },
       bid: oandaQuote?.bid,
       ask: oandaQuote?.ask,
       forex: {
@@ -2844,12 +3123,12 @@ app.get('/api/top-traders/feed', async (req, res) => {
     fetchLiveOandaGoldQuote(),
     fetchLiveTradingViewForex(),
   ]);
-  let goldPrice = oandaQuote ? oandaQuote.close : 4152.0;
-  let eurPrice = forexQuotes.EURUSD ? forexQuotes.EURUSD.close : 1.1242;
-  let gbpPrice = forexQuotes.GBPUSD ? forexQuotes.GBPUSD.close : 1.3195;
-  let btcPrice = 84025.0;
-  let ethPrice = 2712.0;
-  let solPrice = 119.4;
+  let goldPrice = oandaQuote ? oandaQuote.close : 3624.08;
+  let eurPrice = forexQuotes.EURUSD ? forexQuotes.EURUSD.close : 1.08846;
+  let gbpPrice = forexQuotes.GBPUSD ? forexQuotes.GBPUSD.close : 1.30412;
+  let btcPrice = 58930.0;
+  let ethPrice = 1654.2;
+  let solPrice = 71.78;
 
   try {
     const data = await fetchBinanceRestJson(
@@ -4523,7 +4802,7 @@ async function startServer() {
       getWhales: async () => {
         const snap = await getLiveMarketPriceSnapshot(true);
         const p = snap.priceMap;
-        return getLiveWhaleTrades(p.XAUUSD || 4152, p.BTCUSDT || 84025, p.ETHUSDT || 2712, p.SOLUSDT || 119.4);
+        return getLiveWhaleTrades(p.XAUUSD || 3624.08, p.BTCUSDT || 58930, p.ETHUSDT || 1654.2, p.SOLUSDT || 71.78);
       },
     });
   });

@@ -39,14 +39,14 @@ import { getLivePriceStream, LiveMarketTick, ConnectionStatus } from './utils/li
 import { ShieldCheck, Zap, BarChart2, Radio, Bell } from 'lucide-react';
 
 const INITIAL_PAIRS: TradingPairInfo[] = [
-  { symbol: 'XAUUSD', displayName: 'Gold Spot (OANDA / TradingView)', baseAsset: 'XAU', quoteAsset: 'USD', price: 4152.0, change24h: 0.85, high24h: 4165.0, low24h: 4125.0, volume24h: 2850000000, precision: 2, category: 'COMMODITY' },
-  { symbol: 'EURUSD', displayName: 'یورو / دلار (EUR/USD)', baseAsset: 'EUR', quoteAsset: 'USD', price: 1.1242, change24h: -0.78, high24h: 1.1285, low24h: 1.1220, volume24h: 6850000000, precision: 5, category: 'FOREX' },
-  { symbol: 'GBPUSD', displayName: 'پوند / دلار (GBP/USD)', baseAsset: 'GBP', quoteAsset: 'USD', price: 1.3195, change24h: -0.48, high24h: 1.3240, low24h: 1.3180, volume24h: 5200000000, precision: 5, category: 'FOREX' },
-  { symbol: 'BTCUSDT', displayName: 'Bitcoin', baseAsset: 'BTC', quoteAsset: 'USDT', price: 84025.0, change24h: 1.35, high24h: 84400, low24h: 82500, volume24h: 3840000000, precision: 2, category: 'CRYPTO' },
-  { symbol: 'ETHUSDT', displayName: 'Ethereum', baseAsset: 'ETH', quoteAsset: 'USDT', price: 2712.0, change24h: 2.10, high24h: 2735, low24h: 2650, volume24h: 1920000000, precision: 2, category: 'CRYPTO' },
-  { symbol: 'SOLUSDT', displayName: 'Solana', baseAsset: 'SOL', quoteAsset: 'USDT', price: 119.4, change24h: 0.70, high24h: 120.7, low24h: 116.3, volume24h: 1240000000, precision: 2, category: 'CRYPTO' },
-  { symbol: 'BNBUSDT', displayName: 'BNB', baseAsset: 'BNB', quoteAsset: 'USDT', price: 763.5, change24h: 0.22, high24h: 773.5, low24h: 753.8, volume24h: 420000000, precision: 2, category: 'CRYPTO' },
-  { symbol: 'XRPUSDT', displayName: 'XRP', baseAsset: 'XRP', quoteAsset: 'USDT', price: 1.504, change24h: 0.93, high24h: 1.532, low24h: 1.466, volume24h: 980000000, precision: 4, category: 'CRYPTO' },
+  { symbol: 'XAUUSD', displayName: 'Gold Spot (OANDA / TradingView)', baseAsset: 'XAU', quoteAsset: 'USD', price: 3624.08, change24h: -0.75, high24h: 3696.27, low24h: 3592.78, volume24h: 2850000000, precision: 2, category: 'COMMODITY' },
+  { symbol: 'EURUSD', displayName: 'یورو / دلار (EUR/USD)', baseAsset: 'EUR', quoteAsset: 'USD', price: 1.08846, change24h: -0.44, high24h: 1.09401, low24h: 1.08615, volume24h: 6850000000, precision: 5, category: 'FOREX' },
+  { symbol: 'GBPUSD', displayName: 'پوند / دلار (GBP/USD)', baseAsset: 'GBP', quoteAsset: 'USD', price: 1.30412, change24h: -0.41, high24h: 1.31064, low24h: 1.30132, volume24h: 5200000000, precision: 5, category: 'FOREX' },
+  { symbol: 'BTCUSDT', displayName: 'Bitcoin', baseAsset: 'BTC', quoteAsset: 'USDT', price: 58930.0, change24h: -0.92, high24h: 60652.0, low24h: 57873.0, volume24h: 3840000000, precision: 2, category: 'CRYPTO' },
+  { symbol: 'ETHUSDT', displayName: 'Ethereum', baseAsset: 'ETH', quoteAsset: 'USDT', price: 1654.2, change24h: 0.82, high24h: 1691.3, low24h: 1618.2, volume24h: 1920000000, precision: 2, category: 'CRYPTO' },
+  { symbol: 'SOLUSDT', displayName: 'Solana', baseAsset: 'SOL', quoteAsset: 'USDT', price: 71.78, change24h: 1.88, high24h: 72.48, low24h: 69.74, volume24h: 1240000000, precision: 2, category: 'CRYPTO' },
+  { symbol: 'BNBUSDT', displayName: 'BNB', baseAsset: 'BNB', quoteAsset: 'USDT', price: 552.7, change24h: 0.51, high24h: 561.25, low24h: 544.5, volume24h: 420000000, precision: 2, category: 'CRYPTO' },
+  { symbol: 'XRPUSDT', displayName: 'XRP', baseAsset: 'XRP', quoteAsset: 'USDT', price: 0.94, change24h: 1.05, high24h: 0.9502, low24h: 0.9215, volume24h: 980000000, precision: 4, category: 'CRYPTO' },
 ];
 
 const DEFAULT_RISK_SETTINGS: RiskManagementSettings = {
@@ -394,17 +394,21 @@ export default function App() {
   // Fetch live pairs and news on mount
   const fetchMeta = useCallback(async () => {
     try {
+      const ts = Date.now();
       const [pairsRes, newsRes] = await Promise.all([
-        fetch('/api/market/pairs'),
-        fetch('/api/news'),
+        fetch(`/api/market/pairs?_t=${ts}`, { cache: 'no-store' }),
+        fetch(`/api/news?_t=${ts}`, { cache: 'no-store' }),
       ]);
       if (pairsRes.ok) {
         const pData = await pairsRes.json();
         if (pData.pairs) {
           setPairs(pData.pairs);
-          // If current active pair is in the fetched list, update its raw price
+          // If current active pair is in the fetched list, update its raw price & metadata
           const match = pData.pairs.find((p: TradingPairInfo) => p.symbol === selectedPair.symbol);
-          if (match) setRawPrice(match.price);
+          if (match) {
+            setRawPrice(match.price);
+            setSelectedPair(prev => (prev.symbol === match.symbol ? { ...prev, ...match } : prev));
+          }
         }
       }
       if (newsRes.ok) {
@@ -424,7 +428,9 @@ export default function App() {
   const fetchKlines = useCallback(async (symbol: string, tf: Timeframe = timeframe) => {
     setIsRefreshingMarket(true);
     try {
-      const res = await fetch(`/api/market/klines?symbol=${symbol}&interval=${tf}&limit=100`);
+      const res = await fetch(`/api/market/klines?symbol=${symbol}&interval=${tf}&limit=100&_t=${Date.now()}`, {
+        cache: 'no-store',
+      });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.candles) && data.candles.length > 0) {
@@ -473,16 +479,16 @@ export default function App() {
       const currentMt = mtConfigRef.current;
       const currentBotCfg = botConfigRef.current;
 
-      // 1. Update the pair in pairs ticker list with exact exchange metrics
+      // 1. Update the pair in pairs ticker list with exact exchange metrics (preserve 24h metadata if omitted)
       setPairs(prevPairs =>
         prevPairs.map(p => {
           if (p.symbol === tick.symbol) {
             return {
               ...p,
               price: tick.price,
-              change24h: tick.change24h,
-              high24h: tick.high24h,
-              low24h: tick.low24h,
+              change24h: tick.change24h !== undefined ? tick.change24h : p.change24h,
+              high24h: tick.high24h !== undefined ? tick.high24h : p.high24h,
+              low24h: tick.low24h !== undefined ? tick.low24h : p.low24h,
             };
           }
           return p;
@@ -590,9 +596,9 @@ export default function App() {
         setSelectedPair(prev => ({
           ...prev,
           price: calibratedTickPrice,
-          change24h: tick.change24h,
-          high24h: Number((tick.high24h + totalOffsetTick).toFixed(selectedPair.precision)),
-          low24h: Number((tick.low24h + totalOffsetTick).toFixed(selectedPair.precision)),
+          change24h: tick.change24h !== undefined ? tick.change24h : prev.change24h,
+          high24h: tick.high24h !== undefined ? Number((tick.high24h + totalOffsetTick).toFixed(selectedPair.precision)) : prev.high24h,
+          low24h: tick.low24h !== undefined ? Number((tick.low24h + totalOffsetTick).toFixed(selectedPair.precision)) : prev.low24h,
         }));
 
         // Update live developing candle on chart with exact exchange price (only if candles match symbol)
@@ -644,16 +650,17 @@ export default function App() {
       lastKnownCandleEpoch = currentCandleEpoch;
     }, 1000);
 
-    // Periodic safety sync every 15 seconds to ensure candles never drift
+    // Periodic safety sync every 10 seconds to ensure candles & pairs never drift
     const syncInterval = setInterval(() => {
       fetchKlines(selectedPair.symbol, timeframe);
-    }, 15000);
+      fetchMeta();
+    }, 10000);
 
     return () => {
       clearInterval(interval);
       clearInterval(syncInterval);
     };
-  }, [timeframe, selectedPair.symbol, fetchKlines]);
+  }, [timeframe, selectedPair.symbol, fetchKlines, fetchMeta]);
 
   // Run Signal Engine whenever candles, timeframe, or news change (never on stale pair candles)
   useEffect(() => {

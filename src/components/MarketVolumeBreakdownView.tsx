@@ -131,7 +131,7 @@ export const MarketVolumeBreakdownView: React.FC<MarketVolumeBreakdownViewProps>
         side: 'BUY' as const,
         amountUsd: 8400000,
         lotSize: 60,
-        price: 4152.0,
+        price: 3624.08,
         timeAgoFa: 'هم‌اکنون ⚡',
       },
       {
@@ -141,7 +141,7 @@ export const MarketVolumeBreakdownView: React.FC<MarketVolumeBreakdownViewProps>
         side: 'BUY' as const,
         amountUsd: 4200000,
         lotSize: 42,
-        price: 1.1242,
+        price: 1.08846,
         timeAgoFa: '۳ دقیقه پیش',
       },
       {
@@ -151,7 +151,7 @@ export const MarketVolumeBreakdownView: React.FC<MarketVolumeBreakdownViewProps>
         side: 'BUY' as const,
         amountUsd: 12500000,
         lotSize: 148,
-        price: 84025.0,
+        price: 58930.0,
         timeAgoFa: '۶ دقیقه پیش',
       },
       {
@@ -161,7 +161,7 @@ export const MarketVolumeBreakdownView: React.FC<MarketVolumeBreakdownViewProps>
         side: 'SELL' as const,
         amountUsd: 3100000,
         lotSize: 31,
-        price: 1.3195,
+        price: 1.30412,
         timeAgoFa: '۹ دقیقه پیش',
       },
     ],
