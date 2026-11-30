@@ -1,0 +1,6 @@
+{
+  "name": "Precision 1M Scalp AI - تحلیلگر و سیگنال‌دهنده ترید ۱ دقیقه",
+  "description": "سیستم تحلیل تکنیکال و فاندامنتال فوق‌دقیق تایم‌فریم ۱ دقیقه مجهز به هوش مصنوعی جمینای، پایش لحظه‌ای اخبار بازار و مدیریت ریسک سرمایه",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,18 @@
+{
+  "subscribers": [],
+  "settings": {
+    "autoSignalBroadcast": true,
+    "autoOutcomeUpdates": true,
+    "autoWhaleBroadcast": true,
+    "minConfluence": 78,
+    "scanPairs": [
+      "XAUUSD",
+      "EURUSD",
+      "GBPUSD",
+      "BTCUSDT",
+      "ETHUSDT",
+      "SOLUSDT"
+    ]
+  },
+  "lastUpdateOffset": 0
+}
