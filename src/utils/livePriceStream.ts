@@ -39,6 +39,8 @@ export class LivePriceStreamEngine {
 
   // Gold calibration delta between OANDA CFD and PAXG
   private goldOandaDelta = 0;
+  private lastRawPaxgPrice: number | null = null;
+  private lastWsTickAt: Map<string, number> = new Map();
 
   constructor() {
     this.connectWs();
@@ -108,7 +110,8 @@ export class LivePriceStreamEngine {
           const timestamp = data.E || Date.now();
 
           if (rawSymbol === 'PAXGUSDT') {
-            // Gold tick via LBMA tokenized gold, calibrated to OANDA spot
+            this.lastRawPaxgPrice = lastPrice;
+            this.lastWsTickAt.set('XAUUSD', Date.now());
             const calibratedGoldPrice = Number((lastPrice + this.goldOandaDelta).toFixed(2));
             this.lastPrices.set('XAUUSD', calibratedGoldPrice);
             this.broadcastTick({
@@ -121,6 +124,7 @@ export class LivePriceStreamEngine {
               timestamp,
             });
           } else if (rawSymbol === 'EURUSDT') {
+            this.lastWsTickAt.set('EURUSD', Date.now());
             const formattedPrice = Number(lastPrice.toFixed(5));
             this.lastPrices.set('EURUSD', formattedPrice);
             this.broadcastTick({
@@ -133,6 +137,7 @@ export class LivePriceStreamEngine {
               timestamp,
             });
           } else if (rawSymbol === 'GBPUSDT') {
+            this.lastWsTickAt.set('GBPUSD', Date.now());
             const formattedPrice = Number(lastPrice.toFixed(5));
             this.lastPrices.set('GBPUSD', formattedPrice);
             this.broadcastTick({
@@ -145,6 +150,7 @@ export class LivePriceStreamEngine {
               timestamp,
             });
           } else {
+            this.lastWsTickAt.set(rawSymbol, Date.now());
             this.lastPrices.set(rawSymbol, lastPrice);
             this.broadcastTick({
               symbol: rawSymbol,
@@ -168,7 +174,6 @@ export class LivePriceStreamEngine {
       this.ws.onclose = () => {
         if (this.isDestroyed) return;
         this.setStatus('RECONNECTING');
-        // Exponential/Fixed Backoff Reconnect
         this.reconnectTimeoutId = setTimeout(() => {
           this.connectWs();
         }, 3000);
@@ -179,7 +184,7 @@ export class LivePriceStreamEngine {
     }
   }
 
-  // Fast background polling (every 2.5s) to guarantee OANDA TradingView CFD Gold spot is exact
+  // Fast background polling (every 2.5s) to guarantee OANDA CFD Gold spot and fallback ticks stay accurate
   private startFastPolling() {
     const fetchOandaAndFallbacks = async () => {
       if (this.isDestroyed) return;
@@ -188,10 +193,10 @@ export class LivePriceStreamEngine {
         if (res.ok) {
           const data = await res.json();
           if (data?.prices) {
+            const now = Date.now();
             const goldOandaPrice = data.prices['XAUUSD'];
-            const paxgPrice = this.lastPrices.get('PAXGUSDT') || goldOandaPrice;
-            if (goldOandaPrice && paxgPrice) {
-              this.goldOandaDelta = Number((goldOandaPrice - paxgPrice).toFixed(2));
+            if (goldOandaPrice && this.lastRawPaxgPrice) {
+              this.goldOandaDelta = Number((goldOandaPrice - this.lastRawPaxgPrice).toFixed(2));
             }
 
             if (goldOandaPrice) {
@@ -203,14 +208,25 @@ export class LivePriceStreamEngine {
                 high24h: Number((goldOandaPrice + 12).toFixed(2)),
                 low24h: Number((goldOandaPrice - 15).toFixed(2)),
                 volume24h: 2450000000,
-                timestamp: Date.now(),
+                timestamp: now,
               });
             }
 
-            // Also ensure all other pairs have latest baseline
+            // Broadcast backend prices for any pair without fresh WS updates (critical when WS is blocked/delayed)
             Object.entries(data.prices).forEach(([sym, price]) => {
-              if (sym !== 'XAUUSD' && typeof price === 'number' && !this.lastPrices.has(sym)) {
+              if (sym === 'XAUUSD' || typeof price !== 'number' || !Number.isFinite(price)) return;
+              const lastWs = this.lastWsTickAt.get(sym) || 0;
+              if (now - lastWs > 5000) {
                 this.lastPrices.set(sym, price);
+                this.broadcastTick({
+                  symbol: sym,
+                  price,
+                  change24h: 0,
+                  high24h: price,
+                  low24h: price,
+                  volume24h: 0,
+                  timestamp: now,
+                });
               }
             });
           }
