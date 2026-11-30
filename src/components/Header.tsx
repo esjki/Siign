@@ -17,6 +17,7 @@ import {
   BarChart2,
   Users,
   FlaskConical,
+  Landmark,
 } from 'lucide-react';
 import { TradingPairInfo, MetaTraderSyncConfig, Timeframe } from '../types';
 
@@ -43,6 +44,7 @@ interface HeaderProps {
   botOpenTradesCount?: number;
   onJumpToBot?: () => void;
   onJumpToTelegram?: () => void;
+  onJumpToPolitics?: () => void;
   liveConnectionStatus?: 'CONNECTED' | 'CONNECTING' | 'RECONNECTING' | 'OFFLINE';
 }
 
@@ -67,6 +69,7 @@ export const Header: React.FC<HeaderProps> = ({
   botOpenTradesCount = 0,
   onJumpToBot,
   onJumpToTelegram,
+  onJumpToPolitics,
   liveConnectionStatus = 'CONNECTED',
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -265,6 +268,23 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* All Navigation & Tools inside Clean Hamburger Grid */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 text-xs">
+            {/* Political Disclosures (STOCK Act / Trump WLFI) */}
+            <button
+              onClick={() =>
+                runMenuAction(() => {
+                  if (onJumpToPolitics) onJumpToPolitics();
+                  else scrollToElement('political-disclosures-panel');
+                })
+              }
+              className="p-2.5 bg-[#0f231c] hover:bg-[#15352a] border border-emerald-500/60 text-emerald-200 flex items-center gap-2 font-bold transition-all cursor-pointer text-right"
+            >
+              <Landmark className="w-4 h-4 text-emerald-400 shrink-0" />
+              <div className="flex flex-col">
+                <span>سیاست‌ترید (ترامپ / کنگره)</span>
+                <span className="text-[10px] text-emerald-300/80 font-normal">افشاگری STOCK Act و WLFI</span>
+              </div>
+            </button>
+
             {/* Telegram 24/7 Test & Control */}
             <button
               onClick={() => runMenuAction(onJumpToTelegram)}

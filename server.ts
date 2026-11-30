@@ -1,7 +1,6 @@
 import express from 'express';
 import path from 'path';
 import dotenv from 'dotenv';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import { telegram247Service } from './server/telegramBot';
 import type { Candle, MarketNewsItem } from './src/types';
@@ -9,7 +8,7 @@ import type { Candle, MarketNewsItem } from './src/types';
 dotenv.config();
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json());
 
@@ -4221,9 +4220,9 @@ RSI: ${indicators?.rsi?.toFixed(1)} | VWAP: ${indicators?.vwap?.toFixed(2)}
 });
 
 // 7. Health & 24/7 Telegram Signal Bot Routes
-app.get('/api/health', (req, res) => {
+const handleHealthCheck = (_req: express.Request, res: express.Response) => {
   const status = telegram247Service.getPublicStatus();
-  return res.json({
+  return res.status(200).json({
     ok: true,
     uptimeSeconds: status.uptimeSeconds,
     serverScanner247: status.serverScanner247,
@@ -4231,7 +4230,10 @@ app.get('/api/health', (req, res) => {
     pollingActive: status.pollingActive,
     subscribersCount: status.subscribersCount,
   });
-});
+};
+
+app.get('/api/health', handleHealthCheck);
+app.get('/healthz', handleHealthCheck);
 
 app.get('/api/telegram/status', (req, res) => {
   return res.json(telegram247Service.getPublicStatus());
@@ -4335,6 +4337,7 @@ app.post('/api/telegram/test-signal', async (req, res) => {
 // Vite middleware setup
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

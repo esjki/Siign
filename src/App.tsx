@@ -23,6 +23,7 @@ import { SignalHistoryLog } from './components/SignalHistoryLog';
 import { MetaTraderSyncModal } from './components/MetaTraderSyncModal';
 import { TopTradersLiveFeed } from './components/TopTradersLiveFeed';
 import { AutoTradingBotWidget } from './components/AutoTradingBotWidget';
+import { PoliticalDisclosuresPanel, PoliticalDisclosureItem } from './components/PoliticalDisclosuresPanel';
 import { MarketVolumeFlow } from './components/MarketVolumeFlow';
 import { generate1MinuteSignal } from './utils/signalEngine';
 import { computeAllIndicators } from './utils/indicators';
@@ -818,12 +819,113 @@ export default function App() {
     }
   };
 
+  const handleCopyPoliticalDisclosure = (item: PoliticalDisclosureItem) => {
+    const isBuy = item.action === 'BUY';
+    const side: 'LONG' | 'SHORT' = isBuy ? 'LONG' : 'SHORT';
+    const riskBudgetUsd = botConfig.balance * (botConfig.riskPercentPerTrade / 100);
+    const slDeltaPercent = Math.max(0.002, Math.abs(item.entryPrice - item.stopLoss) / item.entryPrice);
+    const positionSizeUsd = Math.min(botConfig.balance * botConfig.leverage, riskBudgetUsd / slDeltaPercent);
+    const marginUsd = Number((positionSizeUsd / botConfig.leverage).toFixed(2));
+    const isGold = item.symbol === 'XAUUSD';
+    const isForex = item.symbol === 'EURUSD' || item.symbol === 'GBPUSD';
+    const rawUnits = positionSizeUsd / item.entryPrice;
+    const lotQuantity = isGold
+      ? Number((rawUnits / 100).toFixed(2))
+      : isForex
+        ? Number((rawUnits / 100000).toFixed(2))
+        : Number(rawUnits.toFixed(4));
+
+    const copiedPosition: PaperTradePosition = {
+      id: `pol_copy_${item.id}_${Date.now()}`,
+      symbol: item.symbol,
+      assetNameFa: item.assetLabelFa,
+      side,
+      entryPrice: item.entryPrice,
+      currentPrice: item.entryPrice,
+      stopLoss: item.stopLoss,
+      takeProfit1: item.tp1,
+      takeProfit2: item.tp2,
+      leverage: botConfig.leverage,
+      marginUsd,
+      positionSizeUsd: Number((marginUsd * botConfig.leverage).toFixed(2)),
+      lotQuantity,
+      unrealizedPnlUsd: 0,
+      unrealizedPnlPercent: 0,
+      openedAt: Date.now(),
+      timeframe,
+      strategyNameFa: `کپی‌ترید سیاست‌ترید (${item.filingCode})`,
+      rationaleFa: `${item.politicianNameFa}: ${item.summaryFa}`,
+      isRiskFree: false,
+    };
+
+    setBotPositions(prev => {
+      const next = [copiedPosition, ...prev];
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('precision_bot_positions', JSON.stringify(next));
+      }
+      return next;
+    });
+
+    if (botConfig.soundAlertsEnabled) {
+      playSignalSound(isBuy ? 'BUY' : 'SELL');
+    }
+  };
+
+  const handleApplyPoliticalToChart = (item: PoliticalDisclosureItem) => {
+    const matchedPair = pairs.find(p => p.symbol === item.symbol);
+    if (matchedPair && matchedPair.symbol !== selectedPair.symbol) {
+      setSelectedPair(matchedPair);
+    }
+    const syntheticTraderPos: TraderLivePosition = {
+      id: `pol_chart_${item.id}`,
+      trader: {
+        id: item.id,
+        name: item.politicianNameFa,
+        avatar: 'https://images.unsplash.com/photo-1541872703-74c5e44368f9?w=120&auto=format&fit=crop&q=80',
+        handle: item.filingCode,
+        badge: 'INSTITUTION',
+        badgeTitleFa: item.institutionFa,
+        winRate: item.historicalWinRate,
+        totalPnlUsd: 2450000,
+        styleFa: item.filingType,
+        verifiedPlatform: item.sourceAttributionFa,
+        followersCount: 14200,
+        walletAddress: item.filingCode,
+      },
+      symbol: item.symbol,
+      assetNameFa: item.assetLabelFa,
+      side: item.action === 'BUY' ? 'LONG' : 'SHORT',
+      entryPrice: item.entryPrice,
+      currentPrice: item.entryPrice,
+      stopLoss: item.stopLoss,
+      takeProfit1: item.tp1,
+      takeProfit2: item.tp2,
+      leverage: 20,
+      positionSizeUsd: 100000,
+      pnlUsd: 0,
+      pnlPercent: 0,
+      status: 'OPEN',
+      timeframe,
+      openedAt: Date.now(),
+      openedTimeAgoFa: 'گزارش رسمی',
+      rationaleFa: item.summaryFa,
+      indicatorsUsed: [item.filingType, item.filingCode],
+      walletAddress: item.filingCode,
+    };
+    setSelectedTraderPosition(syntheticTraderPos);
+    setSelectedWhaleTrade(null);
+    const chartElem = document.getElementById('chart-container-root');
+    if (chartElem) {
+      chartElem.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  };
+
   const isSafeNews = activeSignal ? activeSignal.newsFilterStatus.safeToTrade : true;
   const activeCandles = candlesPair === selectedPair.symbol ? candles : [];
   const indicators = computeAllIndicators(activeCandles);
 
   return (
-    <div className="min-h-screen bg-[#0f1115] text-[#e2e8f0] flex flex-col font-sans selection:bg-[#48bb78]/30 selection:text-[#48bb78]">
+    <div className="min-h-screen bg-[#0B0F17] text-[#F8FAFC] flex flex-col font-sans selection:bg-emerald-500/20 selection:text-emerald-300">
       
       {/* 1. Header Toolbar in Editorial Style */}
       <Header
@@ -857,6 +959,10 @@ export default function App() {
             const el = document.getElementById('telegram-247-panel') || document.getElementById('auto-trading-bot-root');
             if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
           }, 80);
+        }}
+        onJumpToPolitics={() => {
+          const el = document.getElementById('political-disclosures-panel');
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }}
         liveConnectionStatus={liveStatus}
       />
@@ -900,6 +1006,12 @@ export default function App() {
           </div>
 
         </div>
+
+        {/* Political Disclosures & Trump/WLFI Smart Money Feed (STOCK Act / OGE 278e) */}
+        <PoliticalDisclosuresPanel
+          onCopyTradeDisclosure={handleCopyPoliticalDisclosure}
+          onApplyToChart={handleApplyPoliticalToChart}
+        />
 
         {/* Dedicated Automated Paper Trading Bot Terminal */}
         <AutoTradingBotWidget
