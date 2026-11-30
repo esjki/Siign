@@ -280,6 +280,44 @@ async function fetchOkxTicker(instId: string): Promise<{
   }
 }
 
+async function fetchTradingViewSymbolGet(tvSymbol: string): Promise<{
+  close: number;
+  bid: number;
+  ask: number;
+  open: number;
+  high: number;
+  low: number;
+  change: number;
+} | null> {
+  try {
+    const res = await fetch(
+      `https://scanner.tradingview.com/symbol?symbol=${encodeURIComponent(tvSymbol)}&fields=close,bid,ask,open,high,low,change`,
+      {
+        headers: {
+          'Origin': 'https://www.tradingview.com',
+          'Referer': 'https://www.tradingview.com/',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        },
+        signal: AbortSignal.timeout(3000),
+      }
+    );
+    if (!res.ok) return null;
+    const d = await res.json();
+    if (typeof d?.close !== 'number') return null;
+    return {
+      close: d.close,
+      bid: typeof d.bid === 'number' ? d.bid : d.close,
+      ask: typeof d.ask === 'number' ? d.ask : d.close,
+      open: typeof d.open === 'number' ? d.open : d.close,
+      high: typeof d.high === 'number' ? d.high : d.close,
+      low: typeof d.low === 'number' ? d.low : d.close,
+      change: typeof d.change === 'number' ? d.change : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function fetchLiveOandaGoldQuote(): Promise<OandaGoldQuote | null> {
   const now = Date.now();
   if (cachedOandaQuote && (now - cachedOandaQuote.timestamp < 1500)) {
@@ -328,6 +366,26 @@ async function fetchLiveOandaGoldQuote(): Promise<OandaGoldQuote | null> {
   } catch (err) {
     console.warn('Live OANDA TradingView fetch error:', (err as Error).message);
   }
+
+  // Primary B: TradingView /symbol GET fallback (OANDA:XAUUSD)
+  try {
+    const tvGet = await fetchTradingViewSymbolGet('OANDA:XAUUSD');
+    if (tvGet) {
+      const quote: OandaGoldQuote = {
+        close: Number(tvGet.close.toFixed(2)),
+        bid: Number(tvGet.bid.toFixed(2)),
+        ask: Number(tvGet.ask.toFixed(2)),
+        open: Number(tvGet.open.toFixed(2)),
+        high: Number(tvGet.high.toFixed(2)),
+        low: Number(tvGet.low.toFixed(2)),
+        change: Number(tvGet.change.toFixed(2)),
+        volume: 401800,
+        source: 'OANDA:XAUUSD',
+      };
+      cachedOandaQuote = { quote, timestamp: now };
+      return quote;
+    }
+  } catch {}
 
   // Backup 1: Swissquote Institutional Spot XAU/USD BBO (only when actively ticking, skips 22:00-23:00 UTC daily rollover pause)
   try {
@@ -488,8 +546,46 @@ async function fetchLiveTradingViewForex(): Promise<Record<string, ForexQuote>> 
       }
     }
   } catch {
-    // Fall through to Swissquote / Kraken backups
+    // Fall through to TradingView GET / Swissquote / Kraken backups
   }
+
+  // Primary B: TradingView GET /symbol for OANDA:EURUSD & OANDA:GBPUSD
+  try {
+    const [tvEur, tvGbp] = await Promise.all([
+      fetchTradingViewSymbolGet('OANDA:EURUSD'),
+      fetchTradingViewSymbolGet('OANDA:GBPUSD'),
+    ]);
+    if (tvEur || tvGbp) {
+      if (tvEur) {
+        result.EURUSD = {
+          symbol: 'EURUSD',
+          close: Number(tvEur.close.toFixed(5)),
+          bid: Number(tvEur.bid.toFixed(5)),
+          ask: Number(tvEur.ask.toFixed(5)),
+          open: Number(tvEur.open.toFixed(5)),
+          high: Number(tvEur.high.toFixed(5)),
+          low: Number(tvEur.low.toFixed(5)),
+          change: Number(tvEur.change.toFixed(2)),
+          source: 'OANDA:EURUSD',
+        };
+      }
+      if (tvGbp) {
+        result.GBPUSD = {
+          symbol: 'GBPUSD',
+          close: Number(tvGbp.close.toFixed(5)),
+          bid: Number(tvGbp.bid.toFixed(5)),
+          ask: Number(tvGbp.ask.toFixed(5)),
+          open: Number(tvGbp.open.toFixed(5)),
+          high: Number(tvGbp.high.toFixed(5)),
+          low: Number(tvGbp.low.toFixed(5)),
+          change: Number(tvGbp.change.toFixed(2)),
+          source: 'OANDA:GBPUSD',
+        };
+      }
+      cachedForexQuotes = { quotes: result, timestamp: now };
+      return result;
+    }
+  } catch {}
 
   // Backup 1: Swissquote Institutional Spot EUR/USD & GBP/USD + Kraken 24h change/high/low metadata
   try {

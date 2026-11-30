@@ -42,10 +42,19 @@ export class LivePriceStreamEngine {
   private lastRawPaxgPrice: number | null = null;
   private lastWsTickAt: Map<string, number> = new Map();
   private lastServerPollOkAt = 0;
+  private oandaDirectOverrides: Map<string, { price: number; change24h?: number; high24h?: number; low24h?: number; ts: number }> = new Map();
 
   constructor() {
     this.connectWs();
     this.startFastPolling();
+  }
+
+  public getExactSpotPrice(symbol: string): number | null {
+    const entry = this.oandaDirectOverrides.get(symbol);
+    if (entry && Date.now() - entry.ts < 15000) {
+      return entry.price;
+    }
+    return null;
   }
 
   public subscribe(onTick: (tick: LiveMarketTick) => void): () => void {
@@ -67,6 +76,32 @@ export class LivePriceStreamEngine {
     if (this.currentStatus !== status) {
       this.currentStatus = status;
       this.onStatusCallbacks.forEach(cb => cb(status));
+    }
+  }
+
+  private async fetchDirectOandaBrowser(tvTicker: string, appSymbol: string, decimals: number): Promise<{
+    price: number;
+    change24h?: number;
+    high24h?: number;
+    low24h?: number;
+  } | null> {
+    try {
+      const url = `https://scanner.tradingview.com/symbol?symbol=${encodeURIComponent(tvTicker)}&fields=close,bid,ask,open,high,low,change`;
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const d = await res.json();
+      if (typeof d?.close !== 'number' || !Number.isFinite(d.close) || d.close <= 0) return null;
+      const price = Number(d.close.toFixed(decimals));
+      const result = {
+        price,
+        change24h: typeof d.change === 'number' ? Number(d.change.toFixed(2)) : undefined,
+        high24h: typeof d.high === 'number' ? Number(d.high.toFixed(decimals)) : undefined,
+        low24h: typeof d.low === 'number' ? Number(d.low.toFixed(decimals)) : undefined,
+      };
+      this.oandaDirectOverrides.set(appSymbol, { ...result, ts: Date.now() });
+      return result;
+    } catch {
+      return null;
     }
   }
 
@@ -127,6 +162,8 @@ export class LivePriceStreamEngine {
               timestamp,
             });
           } else if (rawSymbol === 'EURUSDT') {
+            const directEur = this.oandaDirectOverrides.get('EURUSD');
+            if (directEur && Date.now() - directEur.ts < 8000) return;
             this.lastWsTickAt.set('EURUSD', Date.now());
             const formattedPrice = Number(lastPrice.toFixed(5));
             this.lastPrices.set('EURUSD', formattedPrice);
@@ -180,7 +217,7 @@ export class LivePriceStreamEngine {
     }
   }
 
-  // Fast background polling (every 2s) to guarantee Spot Gold, Forex, and fallback ticks stay continuously up to date
+  // Fast background polling (every 2s) to guarantee exact OANDA Spot Gold, Forex, and fallback ticks stay continuously synced
   private startFastPolling() {
     const fetchOandaAndFallbacks = async () => {
       if (this.isDestroyed) return;
@@ -193,7 +230,23 @@ export class LivePriceStreamEngine {
             this.lastServerPollOkAt = now;
             this.setStatus('CONNECTED');
 
-            const goldOandaPrice = data.prices['XAUUSD'];
+            const sources: Record<string, string> = data.sources || {};
+            const needsDirectXau = !String(sources.XAUUSD || '').includes('OANDA');
+            const needsDirectEur = !String(sources.EURUSD || '').includes('OANDA');
+            const needsDirectGbp = !String(sources.GBPUSD || '').includes('OANDA');
+
+            // If server IP (e.g. Render) was blocked by TradingView, browser fetches exact OANDA quote via CORS GET directly
+            const [directXau, directEur, directGbp] = await Promise.all([
+              needsDirectXau ? this.fetchDirectOandaBrowser('OANDA:XAUUSD', 'XAUUSD', 2) : Promise.resolve(null),
+              needsDirectEur ? this.fetchDirectOandaBrowser('OANDA:EURUSD', 'EURUSD', 5) : Promise.resolve(null),
+              needsDirectGbp ? this.fetchDirectOandaBrowser('OANDA:GBPUSD', 'GBPUSD', 5) : Promise.resolve(null),
+            ]);
+
+            if (!needsDirectXau && typeof data.prices['XAUUSD'] === 'number') {
+              this.oandaDirectOverrides.set('XAUUSD', { price: data.prices['XAUUSD'], ts: now });
+            }
+
+            const goldOandaPrice = directXau?.price ?? data.prices['XAUUSD'];
             if (typeof goldOandaPrice === 'number' && Number.isFinite(goldOandaPrice)) {
               if (this.lastRawPaxgPrice) {
                 this.goldOandaDelta = Number((goldOandaPrice - this.lastRawPaxgPrice).toFixed(2));
@@ -202,23 +255,25 @@ export class LivePriceStreamEngine {
               this.broadcastTick({
                 symbol: 'XAUUSD',
                 price: goldOandaPrice,
-                change24h: typeof data?.changes?.XAUUSD === 'number' ? data.changes.XAUUSD : undefined,
-                high24h: typeof data?.highs?.XAUUSD === 'number' && data.highs.XAUUSD > 0 ? data.highs.XAUUSD : undefined,
-                low24h: typeof data?.lows?.XAUUSD === 'number' && data.lows.XAUUSD > 0 ? data.lows.XAUUSD : undefined,
+                change24h: directXau?.change24h ?? (typeof data?.changes?.XAUUSD === 'number' ? data.changes.XAUUSD : undefined),
+                high24h: directXau?.high24h ?? (typeof data?.highs?.XAUUSD === 'number' && data.highs.XAUUSD > 0 ? data.highs.XAUUSD : undefined),
+                low24h: directXau?.low24h ?? (typeof data?.lows?.XAUUSD === 'number' && data.lows.XAUUSD > 0 ? data.lows.XAUUSD : undefined),
                 timestamp: now,
               });
             }
 
-            // Broadcast backend prices for Forex (always authoritative) and any crypto without fresh WS updates
-            Object.entries(data.prices).forEach(([sym, price]) => {
-              if (sym === 'XAUUSD' || typeof price !== 'number' || !Number.isFinite(price)) return;
+            // Broadcast backend/OANDA prices for Forex (always authoritative) and any crypto without fresh WS updates
+            Object.entries(data.prices).forEach(([sym, serverPrice]) => {
+              if (sym === 'XAUUSD' || typeof serverPrice !== 'number' || !Number.isFinite(serverPrice)) return;
+              const directFx = sym === 'EURUSD' ? directEur : sym === 'GBPUSD' ? directGbp : null;
+              const price = directFx?.price ?? serverPrice;
               const lastWs = this.lastWsTickAt.get(sym) || 0;
               const isForexPair = sym === 'EURUSD' || sym === 'GBPUSD';
               if (isForexPair || now - lastWs > 4000) {
                 this.lastPrices.set(sym, price);
-                const ch = data?.changes?.[sym];
-                const hi = data?.highs?.[sym];
-                const lo = data?.lows?.[sym];
+                const ch = directFx?.change24h ?? data?.changes?.[sym];
+                const hi = directFx?.high24h ?? data?.highs?.[sym];
+                const lo = directFx?.low24h ?? data?.lows?.[sym];
                 this.broadcastTick({
                   symbol: sym,
                   price,

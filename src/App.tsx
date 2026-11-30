@@ -342,6 +342,7 @@ export default function App() {
   const botConfigRef = useRef<PaperTradingBotConfig>(botConfig);
   const botHistoryRef = useRef<PaperTradeHistoryItem[]>(botHistory);
   const candlesPairRef = useRef<string>(candlesPair);
+  const rawCandlesSourceRef = useRef<string>('');
 
   useEffect(() => { pairsRef.current = pairs; }, [pairs]);
   useEffect(() => { mtConfigRef.current = mtConfig; }, [mtConfig]);
@@ -402,9 +403,14 @@ export default function App() {
       if (pairsRes.ok) {
         const pData = await pairsRes.json();
         if (pData.pairs) {
-          setPairs(pData.pairs);
-          // If current active pair is in the fetched list, update its raw price & metadata
-          const match = pData.pairs.find((p: TradingPairInfo) => p.symbol === selectedPair.symbol);
+          const stream = getLivePriceStream();
+          const syncedPairs: TradingPairInfo[] = pData.pairs.map((p: TradingPairInfo) => {
+            const exact = stream.getExactSpotPrice(p.symbol);
+            return exact !== null ? { ...p, price: exact } : p;
+          });
+          setPairs(syncedPairs);
+          // If current active pair is in the fetched list, update its raw price & metadata (prefer direct OANDA spot if available)
+          const match = syncedPairs.find((p: TradingPairInfo) => p.symbol === selectedPair.symbol);
           if (match) {
             setRawPrice(match.price);
             setSelectedPair(prev => (prev.symbol === match.symbol ? { ...prev, ...match } : prev));
@@ -434,9 +440,33 @@ export default function App() {
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.candles) && data.candles.length > 0) {
+          const serverPriceSource = String(data.priceSource || data.source || '');
+          const exactSpot = getLivePriceStream().getExactSpotPrice(symbol);
+          let nextCandles: Candle[] = data.candles;
+          const decimals = symbol === 'EURUSD' || symbol === 'GBPUSD' ? 5 : symbol === 'XRPUSDT' ? 4 : 2;
+
+          if (!serverPriceSource.includes('OANDA') && exactSpot !== null) {
+            const serverLast = nextCandles[nextCandles.length - 1].close;
+            const anchorDelta = exactSpot - serverLast;
+            if (Math.abs(anchorDelta) > 0) {
+              nextCandles = nextCandles.map((c: Candle) => ({
+                ...c,
+                open: Number((c.open + anchorDelta).toFixed(decimals)),
+                high: Number((c.high + anchorDelta).toFixed(decimals)),
+                low: Number((c.low + anchorDelta).toFixed(decimals)),
+                close: Number((c.close + anchorDelta).toFixed(decimals)),
+              }));
+              rawCandlesSourceRef.current = 'OANDA_DIRECT_ANCHORED';
+            } else {
+              rawCandlesSourceRef.current = serverPriceSource;
+            }
+          } else {
+            rawCandlesSourceRef.current = serverPriceSource;
+          }
+
           setRawCandlesPair(symbol);
-          setRawCandles(data.candles);
-          const lastClose = data.candles[data.candles.length - 1].close;
+          setRawCandles(nextCandles);
+          const lastClose = nextCandles[nextCandles.length - 1].close;
           setRawPrice(lastClose);
         }
       }
@@ -591,6 +621,25 @@ export default function App() {
       // 4. If tick is for active selected pair, update chart & pair price
       if (tick.symbol === selectedPair.symbol) {
         setRawPrice(tick.price);
+
+        // If candles were loaded from a fallback feed before browser OANDA synced, re-anchor whole candle series once
+        const exactSpot = stream.getExactSpotPrice(tick.symbol);
+        if (exactSpot !== null && !rawCandlesSourceRef.current.includes('OANDA')) {
+          rawCandlesSourceRef.current = 'OANDA_DIRECT_ANCHORED';
+          setRawCandles(prevRaw => {
+            if (prevRaw.length === 0) return prevRaw;
+            const prevLast = prevRaw[prevRaw.length - 1].close;
+            const anchorDelta = exactSpot - prevLast;
+            if (Math.abs(anchorDelta) < 0.00001) return prevRaw;
+            return prevRaw.map(c => ({
+              ...c,
+              open: Number((c.open + anchorDelta).toFixed(selectedPair.precision)),
+              high: Number((c.high + anchorDelta).toFixed(selectedPair.precision)),
+              low: Number((c.low + anchorDelta).toFixed(selectedPair.precision)),
+              close: Number((c.close + anchorDelta).toFixed(selectedPair.precision)),
+            }));
+          });
+        }
 
         // Update selected pair price with real exchange tick
         setSelectedPair(prev => ({
