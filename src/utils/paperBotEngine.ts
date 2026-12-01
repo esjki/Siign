@@ -20,11 +20,11 @@ export const DEFAULT_BOT_CONFIG: PaperTradingBotConfig = {
   autoNewsFilter: true,
   soundAlertsEnabled: true,
   selectedPairs: ['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'EURJPY', 'BTCUSDT', 'ETHUSDT'],
-  minConfluenceScore: 78,
+  minConfluenceScore: 80,
   strictSniperMode: true,
   requireMtfAlignment: true,
   minRiskReward: 1.6,
-  cooldownMinutesAfterLoss: 5,
+  cooldownMinutesAfterLoss: 15,
   maxConsecutiveLosses: 2,
 };
 
@@ -244,21 +244,32 @@ export function checkAntiLossGuard(
   symbol: string,
   config: PaperTradingBotConfig,
   tradeHistory: PaperTradeHistoryItem[] = [],
-  now: number = Date.now()
+  now: number = Date.now(),
+  proposedSide?: 'LONG' | 'SHORT'
 ): AutoPilotBlockReason {
-  const lossCooldownMs = (config.cooldownMinutesAfterLoss ?? 5) * 60 * 1000;
-  const winCooldownMs = 90 * 1000; // minimum 90s between trades on same symbol to avoid candle-spam
+  const lossCooldownMs = Math.max(config.cooldownMinutesAfterLoss ?? 15, 10) * 60 * 1000;
+  const flipCooldownMs = 30 * 60 * 1000; // Prevent immediate opposite-direction revenge flips after SL
+  const winCooldownMs = 5 * 60 * 1000; // minimum 5m between trades on same symbol to avoid whipsaw
 
-  // 1. Per-symbol anti-revenge cooldown
+  // 1. Per-symbol anti-revenge & anti-flip cooldown
   const lastForSymbol = tradeHistory.find(t => t.symbol === symbol);
   if (lastForSymbol) {
     const elapsed = now - lastForSymbol.closedAt;
-    if (lastForSymbol.realizedPnlUsd < 0 && elapsed < lossCooldownMs) {
-      const remSec = Math.ceil((lossCooldownMs - elapsed) / 1000);
-      return {
-        blocked: true,
-        reasonFa: `محافظ ضدضرر: توقف ${remSec} ثانیه‌ای روی ${symbol} پس از استاپ اخیر`,
-      };
+    if (lastForSymbol.realizedPnlUsd < 0) {
+      if (elapsed < lossCooldownMs) {
+        const remMin = Math.ceil((lossCooldownMs - elapsed) / 60000);
+        return {
+          blocked: true,
+          reasonFa: `محافظ ضدضرر: توقف ${remMin} دقیقه‌ای روی ${symbol} پس از استاپ اخیر`,
+        };
+      }
+      if (proposedSide && proposedSide !== lastForSymbol.side && elapsed < flipCooldownMs) {
+        const remMin = Math.ceil((flipCooldownMs - elapsed) / 60000);
+        return {
+          blocked: true,
+          reasonFa: `قفل ضدتله معکوس: جلوگیری از تغییر جهت فوری ${symbol} به مدت ${remMin} دقیقه`,
+        };
+      }
     }
     if (elapsed < winCooldownMs) {
       return {
@@ -339,19 +350,19 @@ export function evaluateAutoPilotEntry(
   if (config.strategy === 'ICT_SMC_SNIPER') {
     if (!hasFactor('اسمارت‌مانی')) return null;
   } else if (config.strategy === 'PRECISION_SCALP') {
-    if (!hasFactor('EMA') || !hasFactor('VWAP')) return null;
+    if (!hasFactor('EMA') || (!hasFactor('VWAP') && !hasFactor('ارزش میانگین'))) return null;
   } else if (config.strategy === 'WHALE_COPY_BOT') {
-    if (!hasFactor('حجم') && !hasFactor('اسمارت‌مانی')) return null;
+    if (!hasFactor('حجم') && !hasFactor('ایمپالس') && !hasFactor('اسمارت‌مانی')) return null;
   } else if (config.strategy === 'HYBRID_QUANT') {
     const passedCount = signal.confluenceFactors.filter(f => f.passed).length;
-    if (isStrict && passedCount < 6 && signal.confluenceScore < 80) return null;
+    if (isStrict && passedCount < 6 && signal.confluenceScore < 82) return null;
   }
 
-  // Cooldown & Consecutive-Loss Circuit Breaker
-  const guard = checkAntiLossGuard(signal.pair, config, tradeHistory);
-  if (guard.blocked) return null;
-
   const side: 'LONG' | 'SHORT' = isBuy ? 'LONG' : 'SHORT';
+
+  // Cooldown & Consecutive-Loss & Anti-Flip Circuit Breaker
+  const guard = checkAntiLossGuard(signal.pair, config, tradeHistory, Date.now(), side);
+  if (guard.blocked) return null;
   const precision = pair.precision ?? getPairPrecision(signal.pair, signal.entryPrice || signal.currentPrice);
   const entryPrice = Number((signal.entryPrice || signal.currentPrice).toFixed(precision));
   const stopLoss = Number(signal.stopLoss.toFixed(precision));

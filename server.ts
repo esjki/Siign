@@ -760,7 +760,7 @@ async function fetchMarketKlines(
   spread?: number;
 }> {
   const reqSymbol = (rawSymbol || 'XAUUSD').toUpperCase();
-  const limit = Math.min(Math.max(Number(rawLimit) || 100, 30), 200);
+  const limit = Math.min(Math.max(Number(rawLimit) || 100, 30), 300);
   const interval = (rawInterval || '1m').toLowerCase();
 
   // If Gold (XAUUSD), use real exchange-grade gold klines (PAXGUSDT / XAUT-USDT) calibrated to live spot Gold quote

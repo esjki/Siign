@@ -154,12 +154,14 @@ class Telegram247Service {
     autoSignalBroadcast: true,
     autoOutcomeUpdates: true,
     autoWhaleBroadcast: false,
-    minConfluence: 78,
+    minConfluence: 82,
     scanPairs: ['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'EURJPY', 'BTCUSDT', 'ETHUSDT'],
   };
 
   private trackedSignals: TrackedTelegramSignal[] = [];
   private signalCooldowns = new Map<string, number>();
+  private symbolCooldowns = new Map<string, { timestamp: number; direction: 'LONG' | 'SHORT' }>();
+  private postSlLocks = new Map<string, { timestamp: number; failedDirection: 'LONG' | 'SHORT' }>();
   private sentWhaleIds = new Set<string>();
   private logs: TelegramDeliveryLog[] = [];
 
@@ -559,7 +561,7 @@ class Telegram247Service {
     }
 
     try {
-      const { candles, latestPrice } = await this.deps.fetchKlines(symbol, '1m', 100);
+      const { candles, latestPrice } = await this.deps.fetchKlines(symbol, '1m', 240);
       const signal = generate1MinuteSignal(candles, symbol, DEFAULT_RISK_SETTINGS, this.deps.getNews(), '1m');
       const html = this.formatSignalMessage(signal, latestPrice, true);
       await this.sendMessage(chatId, html, this.buildQuickMenuKeyboard());
@@ -696,20 +698,29 @@ class Telegram247Service {
 
     if (!isActionable) return false;
     if (!signal.newsFilterStatus?.safeToTrade) return false;
-    if (signal.confluenceScore < this.settings.minConfluence) return false;
+    if (signal.confluenceScore < Math.max(this.settings.minConfluence, 80)) return false;
     if (signal.marketRegime === 'RANGING_CHOPPY') return false;
     if (!signal.multiTimeframeStatus.aligned) return false;
+    if (signal.multiTimeframeStatus.tf5m !== signal.multiTimeframeStatus.tf15m) return false;
     if (signal.riskRewardRatio < 1.6) return false;
     return true;
   }
 
+  private hasActiveSignalOnSymbol(symbol: string): TrackedTelegramSignal | undefined {
+    const maxAgeMs = 3 * 60 * 60 * 1000;
+    const now = Date.now();
+    return this.trackedSignals.find(
+      t =>
+        t.symbol === symbol &&
+        (t.status === 'ACTIVE' || t.status === 'TP1_HIT') &&
+        now - t.openedAt < maxAgeMs
+    );
+  }
+
   private trackSignal(signal: ScalpSignal) {
     const direction: 'LONG' | 'SHORT' = signal.type.includes('BUY') ? 'LONG' : 'SHORT';
-    // Avoid duplicating active same-symbol direction
-    const alreadyActive = this.trackedSignals.some(
-      t => t.symbol === signal.pair && t.direction === direction && (t.status === 'ACTIVE' || t.status === 'TP1_HIT')
-    );
-    if (alreadyActive) return;
+    // Never duplicate or open an opposite trade while a signal on this symbol is already active
+    if (this.hasActiveSignalOnSymbol(signal.pair)) return;
 
     const tracked: TrackedTelegramSignal = {
       id: signal.id,
@@ -740,18 +751,60 @@ class Telegram247Service {
     const news = this.deps.getNews();
     for (const symbol of this.settings.scanPairs) {
       try {
-        const { candles, latestPrice } = await this.deps.fetchKlines(symbol, '1m', 100);
-        if (!candles || candles.length < 30) continue;
+        // 1. Strict Active Position Lock: never open a second or opposite signal while symbol trade is active
+        if (this.hasActiveSignalOnSymbol(symbol)) continue;
+
+        const now = Date.now();
+
+        // 2. Symbol-wide minimum cooldown (20m) across ALL directions to prevent rapid flips
+        const lastSym = this.symbolCooldowns.get(symbol);
+        if (lastSym && now - lastSym.timestamp < 20 * 60 * 1000) continue;
+
+        // 3. Post-SL Anti-Revenge Lock: after a Stop-Loss, wait 25m before ANY entry on this symbol
+        const postSl = this.postSlLocks.get(symbol);
+        if (postSl && now - postSl.timestamp < 25 * 60 * 1000) continue;
+
+        // Fetch 240 1m candles (4h window) for accurate 5m/15m MTF aggregation
+        const { candles, latestPrice } = await this.deps.fetchKlines(symbol, '1m', 240);
+        if (!candles || candles.length < 40) continue;
 
         const signal = generate1MinuteSignal(candles, symbol, DEFAULT_RISK_SETTINGS, news, '1m');
         if (!this.isSignalEligibleForBroadcast(signal)) continue;
 
-        const direction = signal.type.includes('BUY') ? 'LONG' : 'SHORT';
+        const direction: 'LONG' | 'SHORT' = signal.type.includes('BUY') ? 'LONG' : 'SHORT';
+        const expectedTrend = direction === 'LONG' ? 'BULLISH' : 'BEARISH';
+
+        // 4. Opposite-direction flip protection: after an SL or recent signal in opposite direction,
+        // require >= 45m cool-off OR ultra-high confluence (>=88%)
+        if (postSl && postSl.failedDirection !== direction && now - postSl.timestamp < 45 * 60 * 1000 && signal.confluenceScore < 88) {
+          continue;
+        }
+        if (lastSym && lastSym.direction !== direction && now - lastSym.timestamp < 40 * 60 * 1000 && signal.confluenceScore < 86) {
+          continue;
+        }
+
         const cooldownKey = `${symbol}:${direction}`;
         const lastSentAt = this.signalCooldowns.get(cooldownKey) || 0;
-        if (Date.now() - lastSentAt < 15 * 60 * 1000) continue;
+        if (now - lastSentAt < 20 * 60 * 1000) continue;
 
-        this.signalCooldowns.set(cooldownKey, Date.now());
+        // 5. Real 5M Cross-Timeframe Verification (prevents 1m spike fakeouts against 5m structure)
+        try {
+          const klines5m = await this.deps.fetchKlines(symbol, '5m', 60);
+          if (klines5m.candles && klines5m.candles.length >= 30) {
+            const sig5m = generate1MinuteSignal(klines5m.candles, symbol, DEFAULT_RISK_SETTINGS, news, '5m');
+            const opposing5m =
+              (direction === 'LONG' && (sig5m.type.includes('SELL') || sig5m.multiTimeframeStatus.tf1m === 'BEARISH')) ||
+              (direction === 'SHORT' && (sig5m.type.includes('BUY') || sig5m.multiTimeframeStatus.tf1m === 'BULLISH'));
+            if (opposing5m || (sig5m.multiTimeframeStatus.tf1m !== expectedTrend && signal.confluenceScore < 88)) {
+              continue;
+            }
+          }
+        } catch {
+          // Proceed with 1m aggregated 5m/15m checks if secondary fetch fails
+        }
+
+        this.signalCooldowns.set(cooldownKey, now);
+        this.symbolCooldowns.set(symbol, { timestamp: now, direction });
         this.trackSignal(signal);
 
         const targets = this.getActiveTargets();
@@ -852,16 +905,22 @@ class Telegram247Service {
         }
       } else if ((isLong && livePrice <= item.stopLoss) || (!isLong && livePrice >= item.stopLoss)) {
         item.status = 'SL_HIT';
+        // Engage anti-revenge / anti-flip cooldown lock on this symbol after SL
+        this.postSlLocks.set(sym, {
+          timestamp: Date.now(),
+          failedDirection: item.direction,
+        });
         const msg = [
           `🛑 <b>حد ضرر (SL) فعال شد — ${escapeHtml(sym)}</b>`,
           `• جهت: ${item.direction} | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code> | خروج: <code>${formatSymbolDisplayPrice(sym, livePrice)}</code>`,
           `• مدت: ${elapsedFa}`,
+          '🛡️ <i>قفل ضدضرر و جلوگیری از معکوس‌گیری فوری روی این نماد فعال شد (۲۵ دقیقه استراحت اجباری).</i>',
         ].join('\n');
         const delivered = await this.broadcastHtml(msg);
         this.pushLog({
           kind: 'OUTCOME',
           symbol: sym,
-          summaryFa: `حد ضرر ${sym} فعال شد.`,
+          summaryFa: `حد ضرر ${sym} فعال شد (قفل ضدضرر روشن شد).`,
           deliveredCount: delivered,
           status: delivered > 0 ? 'SENT' : 'SKIPPED',
         });
@@ -912,7 +971,7 @@ class Telegram247Service {
       finalSignal = input.signal as ScalpSignal;
       livePrice = input.signal.entryPrice;
     } else if (this.deps && ALLOWED_SCAN_PAIRS.includes(symbol as any)) {
-      const { candles, latestPrice } = await this.deps.fetchKlines(symbol, '1m', 100);
+      const { candles, latestPrice } = await this.deps.fetchKlines(symbol, '1m', 240);
       finalSignal = generate1MinuteSignal(candles, symbol, DEFAULT_RISK_SETTINGS, this.deps.getNews(), '1m');
       livePrice = latestPrice;
     }
