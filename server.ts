@@ -139,6 +139,34 @@ interface KrakenTickerInfo {
 
 let cachedKrakenTickers: { map: Record<string, KrakenTickerInfo>; timestamp: number } | null = null;
 
+interface ForexPairMeta {
+  symbol: string;
+  displayName: string;
+  baseAsset: string;
+  quoteAsset: string;
+  decimals: number;
+  defaultPrice: number;
+  defaultChange: number;
+  defaultHigh: number;
+  defaultLow: number;
+  volume24h: number;
+  defaultSpread: number;
+}
+
+const FOREX_PAIRS_CONFIG: ForexPairMeta[] = [
+  { symbol: 'EURUSD', displayName: 'یورو / دلار (EUR/USD)', baseAsset: 'EUR', quoteAsset: 'USD', decimals: 5, defaultPrice: 1.08846, defaultChange: -0.44, defaultHigh: 1.09401, defaultLow: 1.08615, volume24h: 6850000000, defaultSpread: 0.00015 },
+  { symbol: 'GBPUSD', displayName: 'پوند / دلار (GBP/USD)', baseAsset: 'GBP', quoteAsset: 'USD', decimals: 5, defaultPrice: 1.30412, defaultChange: -0.41, defaultHigh: 1.31064, defaultLow: 1.30132, volume24h: 5200000000, defaultSpread: 0.00015 },
+  { symbol: 'USDJPY', displayName: 'دلار / ین ژاپن (USD/JPY)', baseAsset: 'USD', quoteAsset: 'JPY', decimals: 3, defaultPrice: 160.058, defaultChange: 0.32, defaultHigh: 160.850, defaultLow: 159.420, volume24h: 6100000000, defaultSpread: 0.015 },
+  { symbol: 'AUDUSD', displayName: 'دلار استرالیا / دلار (AUD/USD)', baseAsset: 'AUD', quoteAsset: 'USD', decimals: 5, defaultPrice: 0.66280, defaultChange: 0.18, defaultHigh: 0.66650, defaultLow: 0.65980, volume24h: 3400000000, defaultSpread: 0.00015 },
+  { symbol: 'USDCAD', displayName: 'دلار آمریکا / دلار کانادا (USD/CAD)', baseAsset: 'USD', quoteAsset: 'CAD', decimals: 5, defaultPrice: 1.42755, defaultChange: 0.21, defaultHigh: 1.43180, defaultLow: 1.42240, volume24h: 3100000000, defaultSpread: 0.00015 },
+  { symbol: 'USDCHF', displayName: 'دلار / فرانک سوئیس (USD/CHF)', baseAsset: 'USD', quoteAsset: 'CHF', decimals: 5, defaultPrice: 0.84792, defaultChange: -0.15, defaultHigh: 0.85140, defaultLow: 0.84520, volume24h: 2600000000, defaultSpread: 0.00015 },
+  { symbol: 'EURJPY', displayName: 'یورو / ین ژاپن (EUR/JPY)', baseAsset: 'EUR', quoteAsset: 'JPY', decimals: 3, defaultPrice: 173.760, defaultChange: -0.12, defaultHigh: 174.450, defaultLow: 173.120, volume24h: 2900000000, defaultSpread: 0.018 },
+];
+
+const FOREX_META_MAP: Record<string, ForexPairMeta> = Object.fromEntries(
+  FOREX_PAIRS_CONFIG.map(cfg => [cfg.symbol, cfg])
+);
+
 async function fetchKrakenTickers(): Promise<Record<string, KrakenTickerInfo>> {
   const now = Date.now();
   if (cachedKrakenTickers && now - cachedKrakenTickers.timestamp < 2500) {
@@ -148,7 +176,7 @@ async function fetchKrakenTickers(): Promise<Record<string, KrakenTickerInfo>> {
   const out: Record<string, KrakenTickerInfo> = {};
   try {
     const res = await fetch(
-      'https://api.kraken.com/0/public/Ticker?pair=PAXGUSD,EURUSD,GBPUSD,XBTUSD,ETHUSD,SOLUSD,XRPUSD',
+      'https://api.kraken.com/0/public/Ticker?pair=PAXGUSD,EURUSD,GBPUSD,USDJPY,AUDUSD,USDCAD,USDCHF,EURJPY,XBTUSD,ETHUSD,SOLUSD,XRPUSD',
       { signal: AbortSignal.timeout(3500) }
     );
     if (res.ok) {
@@ -157,8 +185,13 @@ async function fetchKrakenTickers(): Promise<Record<string, KrakenTickerInfo>> {
       if (result && typeof result === 'object') {
         const keyMap: Array<[RegExp, string]> = [
           [/PAXG/i, 'XAUUSD'],
-          [/EUR/i, 'EURUSD'],
-          [/GBP/i, 'GBPUSD'],
+          [/EUR.*JPY/i, 'EURJPY'],
+          [/EUR.*USD/i, 'EURUSD'],
+          [/GBP.*USD/i, 'GBPUSD'],
+          [/USD.*JPY/i, 'USDJPY'],
+          [/AUD.*USD/i, 'AUDUSD'],
+          [/USD.*CAD/i, 'USDCAD'],
+          [/USD.*CHF/i, 'USDCHF'],
           [/XBT|BTC/i, 'BTCUSDT'],
           [/ETH/i, 'ETHUSDT'],
           [/SOL/i, 'SOLUSDT'],
@@ -175,7 +208,8 @@ async function fetchKrakenTickers(): Promise<Record<string, KrakenTickerInfo>> {
           const high = parseFloat(v.h?.[1] ?? v.h?.[0] ?? v.c[0]);
           const low = parseFloat(v.l?.[1] ?? v.l?.[0] ?? v.c[0]);
           const change = open > 0 ? Number((((close - open) / open) * 100).toFixed(2)) : 0;
-          const decimals = sym === 'EURUSD' || sym === 'GBPUSD' ? 5 : sym === 'XRPUSDT' ? 4 : 2;
+          const fxMeta = FOREX_META_MAP[sym];
+          const decimals = fxMeta ? fxMeta.decimals : sym === 'XRPUSDT' ? 4 : 2;
           out[sym] = {
             close: Number(close.toFixed(decimals)),
             bid: Number(bid.toFixed(decimals)),
@@ -493,12 +527,22 @@ async function fetchLiveTradingViewForex(): Promise<Record<string, ForexQuote>> 
     return cachedForexQuotes.quotes;
   }
 
-  const result: Record<string, ForexQuote> = {
-    EURUSD: { symbol: 'EURUSD', close: 1.08846, bid: 1.08833, ask: 1.08860, open: 1.09331, high: 1.09401, low: 1.08615, change: -0.44 },
-    GBPUSD: { symbol: 'GBPUSD', close: 1.30412, bid: 1.30401, ask: 1.30424, open: 1.30953, high: 1.31064, low: 1.30132, change: -0.41 },
-  };
+  const result: Record<string, ForexQuote> = {};
+  for (const cfg of FOREX_PAIRS_CONFIG) {
+    result[cfg.symbol] = {
+      symbol: cfg.symbol,
+      close: cfg.defaultPrice,
+      bid: Number((cfg.defaultPrice - cfg.defaultSpread).toFixed(cfg.decimals)),
+      ask: Number((cfg.defaultPrice + cfg.defaultSpread).toFixed(cfg.decimals)),
+      open: cfg.defaultPrice,
+      high: cfg.defaultHigh,
+      low: cfg.defaultLow,
+      change: cfg.defaultChange,
+    };
+  }
 
   try {
+    const tickers = FOREX_PAIRS_CONFIG.flatMap(c => [`OANDA:${c.symbol}`, `FX:${c.symbol}`]);
     const response = await fetch('https://scanner.tradingview.com/forex/scan', {
       method: 'POST',
       headers: {
@@ -508,7 +552,7 @@ async function fetchLiveTradingViewForex(): Promise<Record<string, ForexQuote>> 
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
       },
       body: JSON.stringify({
-        symbols: { tickers: ['OANDA:EURUSD', 'OANDA:GBPUSD', 'FX:EURUSD', 'FX:GBPUSD'] },
+        symbols: { tickers },
         columns: ['close', 'bid', 'ask', 'open', 'high', 'low', 'change']
       }),
       signal: AbortSignal.timeout(3500)
@@ -517,29 +561,32 @@ async function fetchLiveTradingViewForex(): Promise<Record<string, ForexQuote>> 
     if (response.ok) {
       const data = await response.json();
       if (Array.isArray(data?.data) && data.data.length > 0) {
-        let gotAny = false;
+        let gotCount = 0;
         for (const item of data.data) {
           const s = String(item.s || '');
           const d = item.d;
           if (Array.isArray(d) && typeof d[0] === 'number') {
-            const sym = s.includes('EURUSD') ? 'EURUSD' : s.includes('GBPUSD') ? 'GBPUSD' : null;
-            if (sym && (!result[sym]?.source || s.startsWith('OANDA:'))) {
-              gotAny = true;
-              result[sym] = {
-                symbol: sym,
-                close: Number(d[0].toFixed(5)),
-                bid: Number((d[1] ?? d[0] - 0.00015).toFixed(5)),
-                ask: Number((d[2] ?? d[0] + 0.00015).toFixed(5)),
-                open: Number((d[3] ?? d[0]).toFixed(5)),
-                high: Number((d[4] ?? d[0] + 0.003).toFixed(5)),
-                low: Number((d[5] ?? d[0] - 0.003).toFixed(5)),
+            const matchedCfg = FOREX_PAIRS_CONFIG.find(c => s.endsWith(`:${c.symbol}`));
+            if (matchedCfg && (!result[matchedCfg.symbol]?.source || s.startsWith('OANDA:'))) {
+              gotCount++;
+              const dec = matchedCfg.decimals;
+              const spread = matchedCfg.defaultSpread;
+              const band = matchedCfg.symbol.endsWith('JPY') ? 0.4 : 0.003;
+              result[matchedCfg.symbol] = {
+                symbol: matchedCfg.symbol,
+                close: Number(d[0].toFixed(dec)),
+                bid: Number((d[1] ?? d[0] - spread).toFixed(dec)),
+                ask: Number((d[2] ?? d[0] + spread).toFixed(dec)),
+                open: Number((d[3] ?? d[0]).toFixed(dec)),
+                high: Number((d[4] ?? d[0] + band).toFixed(dec)),
+                low: Number((d[5] ?? d[0] - band).toFixed(dec)),
                 change: Number((d[6] ?? 0).toFixed(2)),
                 source: s,
               };
             }
           }
         }
-        if (gotAny) {
+        if (gotCount > 0) {
           cachedForexQuotes = { quotes: result, timestamp: now };
           return result;
         }
@@ -549,88 +596,70 @@ async function fetchLiveTradingViewForex(): Promise<Record<string, ForexQuote>> 
     // Fall through to TradingView GET / Swissquote / Kraken backups
   }
 
-  // Primary B: TradingView GET /symbol for OANDA:EURUSD & OANDA:GBPUSD
+  // Primary B: TradingView GET /symbol for all OANDA Forex pairs
   try {
-    const [tvEur, tvGbp] = await Promise.all([
-      fetchTradingViewSymbolGet('OANDA:EURUSD'),
-      fetchTradingViewSymbolGet('OANDA:GBPUSD'),
-    ]);
-    if (tvEur || tvGbp) {
-      if (tvEur) {
-        result.EURUSD = {
-          symbol: 'EURUSD',
-          close: Number(tvEur.close.toFixed(5)),
-          bid: Number(tvEur.bid.toFixed(5)),
-          ask: Number(tvEur.ask.toFixed(5)),
-          open: Number(tvEur.open.toFixed(5)),
-          high: Number(tvEur.high.toFixed(5)),
-          low: Number(tvEur.low.toFixed(5)),
-          change: Number(tvEur.change.toFixed(2)),
-          source: 'OANDA:EURUSD',
+    const tvResults = await Promise.all(
+      FOREX_PAIRS_CONFIG.map(async (cfg) => ({
+        cfg,
+        quote: await fetchTradingViewSymbolGet(`OANDA:${cfg.symbol}`),
+      }))
+    );
+    let gotAnyTv = false;
+    for (const { cfg, quote } of tvResults) {
+      if (quote) {
+        gotAnyTv = true;
+        result[cfg.symbol] = {
+          symbol: cfg.symbol,
+          close: Number(quote.close.toFixed(cfg.decimals)),
+          bid: Number(quote.bid.toFixed(cfg.decimals)),
+          ask: Number(quote.ask.toFixed(cfg.decimals)),
+          open: Number(quote.open.toFixed(cfg.decimals)),
+          high: Number(quote.high.toFixed(cfg.decimals)),
+          low: Number(quote.low.toFixed(cfg.decimals)),
+          change: Number(quote.change.toFixed(2)),
+          source: `OANDA:${cfg.symbol}`,
         };
       }
-      if (tvGbp) {
-        result.GBPUSD = {
-          symbol: 'GBPUSD',
-          close: Number(tvGbp.close.toFixed(5)),
-          bid: Number(tvGbp.bid.toFixed(5)),
-          ask: Number(tvGbp.ask.toFixed(5)),
-          open: Number(tvGbp.open.toFixed(5)),
-          high: Number(tvGbp.high.toFixed(5)),
-          low: Number(tvGbp.low.toFixed(5)),
-          change: Number(tvGbp.change.toFixed(2)),
-          source: 'OANDA:GBPUSD',
-        };
-      }
+    }
+    if (gotAnyTv) {
       cachedForexQuotes = { quotes: result, timestamp: now };
       return result;
     }
   } catch {}
 
-  // Backup 1: Swissquote Institutional Spot EUR/USD & GBP/USD + Kraken 24h change/high/low metadata
+  // Backup 1: Swissquote Institutional Spot BBO + Kraken 24h change/high/low metadata
   try {
-    const [sqEur, sqGbp, kraken] = await Promise.all([
-      fetchSwissquoteBbo('EUR', 'USD'),
-      fetchSwissquoteBbo('GBP', 'USD'),
+    const [sqList, kraken] = await Promise.all([
+      Promise.all(
+        FOREX_PAIRS_CONFIG.map(async (cfg) => ({
+          cfg,
+          sq: await fetchSwissquoteBbo(cfg.baseAsset, cfg.quoteAsset),
+        }))
+      ),
       fetchKrakenTickers(),
     ]);
-    let gotLive = false;
-    if (sqEur && sqEur.ts > 0 && Math.abs(now - sqEur.ts) < 180_000) {
-      const kEur = kraken.EURUSD;
-      result.EURUSD = {
-        symbol: 'EURUSD',
-        close: Number(sqEur.mid.toFixed(5)),
-        bid: Number(sqEur.bid.toFixed(5)),
-        ask: Number(sqEur.ask.toFixed(5)),
-        open: kEur?.open ?? Number(sqEur.mid.toFixed(5)),
-        high: kEur?.high ?? Number(sqEur.mid.toFixed(5)),
-        low: kEur?.low ?? Number(sqEur.mid.toFixed(5)),
-        change: kEur?.change ?? 0,
-        source: 'Swissquote Spot EUR/USD',
-      };
-      gotLive = true;
-    } else if (kraken.EURUSD) {
-      result.EURUSD = { symbol: 'EURUSD', ...kraken.EURUSD, source: 'Kraken EURUSD' };
-      gotLive = true;
-    }
 
-    if (sqGbp && sqGbp.ts > 0 && Math.abs(now - sqGbp.ts) < 180_000) {
-      const kGbp = kraken.GBPUSD;
-      result.GBPUSD = {
-        symbol: 'GBPUSD',
-        close: Number(sqGbp.mid.toFixed(5)),
-        bid: Number(sqGbp.bid.toFixed(5)),
-        ask: Number(sqGbp.ask.toFixed(5)),
-        open: kGbp?.open ?? Number(sqGbp.mid.toFixed(5)),
-        high: kGbp?.high ?? Number(sqGbp.mid.toFixed(5)),
-        low: kGbp?.low ?? Number(sqGbp.mid.toFixed(5)),
-        change: kGbp?.change ?? 0,
-        source: 'Swissquote Spot GBP/USD',
-      };
-      gotLive = true;
-    } else if (kraken.GBPUSD) {
-      result.GBPUSD = { symbol: 'GBPUSD', ...kraken.GBPUSD, source: 'Kraken GBPUSD' };
-      gotLive = true;
+    let gotLive = false;
+    for (const { cfg, sq } of sqList) {
+      const kMeta = kraken[cfg.symbol];
+      if (sq && sq.ts > 0 && Math.abs(now - sq.ts) < 180_000) {
+        const close = Number(sq.mid.toFixed(cfg.decimals));
+        result[cfg.symbol] = {
+          symbol: cfg.symbol,
+          close,
+          bid: Number(sq.bid.toFixed(cfg.decimals)),
+          ask: Number(sq.ask.toFixed(cfg.decimals)),
+          open: kMeta?.open ?? close,
+          high: kMeta?.high ?? close,
+          low: kMeta?.low ?? close,
+          change: kMeta?.change ?? 0,
+          source: `Swissquote Spot ${cfg.baseAsset}/${cfg.quoteAsset}`,
+        };
+        gotLive = true;
+      } else if (kMeta) {
+        result[cfg.symbol] = { symbol: cfg.symbol, ...kMeta, source: `Kraken ${cfg.symbol}` };
+        gotLive = true;
+      }
     }
 
     if (gotLive) {
@@ -665,15 +694,15 @@ async function fetchLiveTradingViewForex(): Promise<Record<string, ForexQuote>> 
 
 // Fallback synthetic candle generator for extreme reliability
 function generateRealisticKlines(symbol: string, count: number = 100, customBasePrice?: number, interval: string = '1m') {
-  let basePrice = customBasePrice || 3624.0; // Current Live Gold Spot
-  if (symbol.includes('BTC')) basePrice = customBasePrice || 58930.0;
+  const fxCfg = FOREX_META_MAP[symbol];
+  let basePrice = customBasePrice || 3624.0;
+  if (fxCfg) basePrice = customBasePrice || fxCfg.defaultPrice;
+  else if (symbol.includes('BTC')) basePrice = customBasePrice || 58930.0;
   else if (symbol.includes('ETH')) basePrice = customBasePrice || 1654.0;
   else if (symbol.includes('SOL')) basePrice = customBasePrice || 71.8;
   else if (symbol.includes('BNB')) basePrice = customBasePrice || 552.7;
   else if (symbol.includes('XRP')) basePrice = customBasePrice || 0.94;
   else if (symbol.includes('DOGE')) basePrice = customBasePrice || 0.14;
-  else if (symbol.includes('EUR')) basePrice = customBasePrice || 1.0884;
-  else if (symbol.includes('GBP')) basePrice = customBasePrice || 1.3041;
   else if (symbol.includes('XAU') || symbol.includes('GOLD')) basePrice = customBasePrice || 3624.0;
 
   const intervalMsMap: Record<string, number> = {
@@ -686,7 +715,7 @@ function generateRealisticKlines(symbol: string, count: number = 100, customBase
     '1d': 24 * 60 * 60 * 1000,
   };
 
-  const isForex = symbol.includes('EUR') || symbol.includes('GBP');
+  const isForex = Boolean(fxCfg);
   const isGold = symbol.includes('XAU') || symbol.includes('GOLD');
   const stepMs = intervalMsMap[interval] || 60 * 1000;
   const volMultiplier = Math.sqrt(stepMs / 60000);
@@ -699,7 +728,7 @@ function generateRealisticKlines(symbol: string, count: number = 100, customBase
     const baseVol = current * (isGold ? 0.0004 : isForex ? 0.0002 : 0.0012);
     const volatility = baseVol * volMultiplier;
     const change = (Math.random() - 0.49) * volatility;
-    const decimals = isGold ? 2 : isForex ? 5 : 4;
+    const decimals = isGold ? 2 : fxCfg ? fxCfg.decimals : 4;
     const open = Number(current.toFixed(decimals));
     const close = Number((open + change).toFixed(decimals));
     const high = Number((Math.max(open, close) + Math.random() * volatility * 0.4).toFixed(decimals));
@@ -832,10 +861,13 @@ async function fetchMarketKlines(
     };
   }
 
-  // If Forex: EURUSD or GBPUSD (use live Kraken FX OHLC first, never dead Binance GBPUSDT)
-  if (reqSymbol === 'EURUSD' || reqSymbol === 'GBPUSD') {
+  // If Forex (EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD, USDCHF, EURJPY)
+  const fxConfig = FOREX_META_MAP[reqSymbol];
+  if (fxConfig) {
     const forexQuotes = await fetchLiveTradingViewForex();
     const forexQuote = forexQuotes[reqSymbol];
+    const dec = fxConfig.decimals;
+    const spread = fxConfig.defaultSpread;
 
     try {
       const krakenIntervalMap: Record<string, number> = {
@@ -873,6 +905,80 @@ async function fetchMarketKlines(
         }
       } catch {}
 
+      const recentSlice = rawCandles.slice(-20);
+      const nonFlatRecent = recentSlice.filter(c => c.high > c.low || c.open !== c.close).length;
+
+      if (rawCandles.length === 0 || nonFlatRecent < 6) {
+        try {
+          const yfMap: Record<string, { iv: string; range: string }> = {
+            '1m': { iv: '1m', range: '1d' },
+            '5m': { iv: '5m', range: '5d' },
+            '15m': { iv: '15m', range: '5d' },
+            '30m': { iv: '30m', range: '1mo' },
+            '1h': { iv: '60m', range: '1mo' },
+            '4h': { iv: '60m', range: '3mo' },
+            '1d': { iv: '1d', range: '1y' },
+          };
+          const yfCfg = yfMap[interval] || { iv: '1m', range: '1d' };
+          const yfRes = await fetch(
+            `https://query1.finance.yahoo.com/v8/finance/chart/${reqSymbol}=X?interval=${yfCfg.iv}&range=${yfCfg.range}`,
+            { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(4000) }
+          );
+          if (yfRes.ok) {
+            const yfJson = await yfRes.json();
+            const resObj = yfJson?.chart?.result?.[0];
+            const ts: number[] = Array.isArray(resObj?.timestamp) ? resObj.timestamp : [];
+            const q = resObj?.indicators?.quote?.[0];
+            if (ts.length > 0 && q?.open && q?.high && q?.low && q?.close) {
+              const parsed: Candle[] = [];
+              for (let i = 0; i < ts.length; i++) {
+                const o = q.open[i];
+                const h = q.high[i];
+                const l = q.low[i];
+                const c = q.close[i];
+                if (
+                  typeof o === 'number' && Number.isFinite(o) && o > 0 &&
+                  typeof h === 'number' && Number.isFinite(h) && h > 0 &&
+                  typeof l === 'number' && Number.isFinite(l) && l > 0 &&
+                  typeof c === 'number' && Number.isFinite(c) && c > 0
+                ) {
+                  parsed.push({
+                    time: ts[i] * 1000,
+                    open: o,
+                    high: h,
+                    low: l,
+                    close: c,
+                    volume: typeof q.volume?.[i] === 'number' && q.volume[i] > 0 ? q.volume[i] : 1000,
+                  });
+                }
+              }
+              let finalYf = parsed;
+              if (interval === '4h' && parsed.length >= 4) {
+                const grouped: Candle[] = [];
+                for (let i = 0; i < parsed.length; i += 4) {
+                  const chunk = parsed.slice(i, i + 4);
+                  if (chunk.length > 0) {
+                    grouped.push({
+                      time: chunk[0].time,
+                      open: chunk[0].open,
+                      high: Math.max(...chunk.map(b => b.high)),
+                      low: Math.min(...chunk.map(b => b.low)),
+                      close: chunk[chunk.length - 1].close,
+                      volume: chunk.reduce((acc, b) => acc + b.volume, 0),
+                    });
+                  }
+                }
+                finalYf = grouped;
+              }
+              const yfNonFlat = finalYf.slice(-20).filter(c => c.high > c.low || c.open !== c.close).length;
+              if (finalYf.length >= 10 && yfNonFlat > nonFlatRecent) {
+                rawCandles = finalYf.slice(-limit);
+              }
+            }
+          }
+        } catch {}
+      }
+
       if (rawCandles.length === 0 && reqSymbol === 'EURUSD') {
         const binanceInterval = interval === '1h' ? '1h' : interval === '4h' ? '4h' : interval === '1d' ? '1d' : interval;
         const data = await fetchBinanceRestJson(
@@ -898,10 +1004,10 @@ async function fetchMarketKlines(
 
         const calibratedCandles = rawCandles.map(c => ({
           time: c.time,
-          open: Number((c.open + delta).toFixed(5)),
-          high: Number((c.high + delta).toFixed(5)),
-          low: Number((c.low + delta).toFixed(5)),
-          close: Number((c.close + delta).toFixed(5)),
+          open: Number((c.open + delta).toFixed(dec)),
+          high: Number((c.high + delta).toFixed(dec)),
+          low: Number((c.low + delta).toFixed(dec)),
+          close: Number((c.close + delta).toFixed(dec)),
           volume: c.volume
         }));
 
@@ -919,16 +1025,16 @@ async function fetchMarketKlines(
           interval,
           candles: calibratedCandles,
           latestPrice: targetPrice,
-          bid: forexQuote?.bid ?? Number((targetPrice - 0.00015).toFixed(5)),
-          ask: forexQuote?.ask ?? Number((targetPrice + 0.00015).toFixed(5)),
-          spread: forexQuote ? Number((forexQuote.ask - forexQuote.bid).toFixed(5)) : 0.0003,
+          bid: forexQuote?.bid ?? Number((targetPrice - spread).toFixed(dec)),
+          ask: forexQuote?.ask ?? Number((targetPrice + spread).toFixed(dec)),
+          spread: forexQuote ? Number((forexQuote.ask - forexQuote.bid).toFixed(dec)) : Number((spread * 2).toFixed(dec)),
         };
       }
     } catch (err) {
       console.warn('Forex klines fetch failed:', (err as Error).message);
     }
 
-    const fallbackTarget = forexQuote ? forexQuote.close : (reqSymbol === 'EURUSD' ? 1.08846 : 1.30412);
+    const fallbackTarget = forexQuote ? forexQuote.close : fxConfig.defaultPrice;
     const fallbackCandles = generateRealisticKlines(reqSymbol, limit, fallbackTarget, interval);
     return {
       success: true,
@@ -939,9 +1045,9 @@ async function fetchMarketKlines(
       interval,
       candles: fallbackCandles,
       latestPrice: fallbackTarget,
-      bid: forexQuote?.bid ?? Number((fallbackTarget - 0.00015).toFixed(5)),
-      ask: forexQuote?.ask ?? Number((fallbackTarget + 0.00015).toFixed(5)),
-      spread: 0.0003,
+      bid: forexQuote?.bid ?? Number((fallbackTarget - spread).toFixed(dec)),
+      ask: forexQuote?.ask ?? Number((fallbackTarget + spread).toFixed(dec)),
+      spread: Number((spread * 2).toFixed(dec)),
     };
   }
 
@@ -992,8 +1098,19 @@ app.get('/api/market/pairs', async (req, res) => {
 
   const pairs = [
     { symbol: 'XAUUSD', displayName: 'Gold Spot (OANDA / TradingView)', baseAsset: 'XAU', quoteAsset: 'USD', price: 3624.08, change24h: -0.75, high24h: 3696.27, low24h: 3592.78, volume24h: 2850000000, precision: 2, category: 'COMMODITY' as const },
-    { symbol: 'EURUSD', displayName: 'یورو / دلار (EUR/USD)', baseAsset: 'EUR', quoteAsset: 'USD', price: 1.08846, change24h: -0.44, high24h: 1.09401, low24h: 1.08615, volume24h: 6850000000, precision: 5, category: 'FOREX' as const },
-    { symbol: 'GBPUSD', displayName: 'پوند / دلار (GBP/USD)', baseAsset: 'GBP', quoteAsset: 'USD', price: 1.30412, change24h: -0.41, high24h: 1.31064, low24h: 1.30132, volume24h: 5200000000, precision: 5, category: 'FOREX' as const },
+    ...FOREX_PAIRS_CONFIG.map(c => ({
+      symbol: c.symbol,
+      displayName: c.displayName,
+      baseAsset: c.baseAsset,
+      quoteAsset: c.quoteAsset,
+      price: c.defaultPrice,
+      change24h: c.defaultChange,
+      high24h: c.defaultHigh,
+      low24h: c.defaultLow,
+      volume24h: c.volume24h,
+      precision: c.decimals,
+      category: 'FOREX' as const,
+    })),
     { symbol: 'BTCUSDT', displayName: 'Bitcoin', baseAsset: 'BTC', quoteAsset: 'USDT', price: 58930.0, change24h: -0.92, high24h: 60652.0, low24h: 57873.0, volume24h: 3840000000, precision: 2, category: 'CRYPTO' as const },
     { symbol: 'ETHUSDT', displayName: 'Ethereum', baseAsset: 'ETH', quoteAsset: 'USDT', price: 1654.2, change24h: 0.82, high24h: 1691.3, low24h: 1618.2, volume24h: 1920000000, precision: 2, category: 'CRYPTO' as const },
     { symbol: 'SOLUSDT', displayName: 'Solana', baseAsset: 'SOL', quoteAsset: 'USDT', price: 71.78, change24h: 1.88, high24h: 72.48, low24h: 69.74, volume24h: 1240000000, precision: 2, category: 'CRYPTO' as const },
@@ -1012,7 +1129,7 @@ app.get('/api/market/pairs', async (req, res) => {
       tickerData.forEach(t => tickerMap.set(t.symbol, t));
 
       pairs.forEach((p, idx) => {
-        if (idx === 0 || p.symbol === 'GBPUSD') return; // Gold & GBP handled via institutional spot feeds below
+        if (idx === 0 || (p.category === 'FOREX' && p.symbol !== 'EURUSD')) return;
         const binanceKey = p.symbol === 'EURUSD' ? 'EURUSDT' : p.symbol;
         const match = tickerMap.get(binanceKey);
         if (match) {
@@ -1046,25 +1163,18 @@ app.get('/api/market/pairs', async (req, res) => {
     console.warn('Targeted ticker failed:', (err as Error).message);
   }
 
-  // 2. Prioritize live TradingView / Swissquote / Kraken Forex quote for EURUSD & GBPUSD
+  // 2. Prioritize live TradingView / Swissquote / Kraken Forex quotes for all 7 FX pairs
   try {
     const forexQuotes = await fetchLiveTradingViewForex();
-    if (forexQuotes.EURUSD) {
-      const eurPair = pairs.find(p => p.symbol === 'EURUSD');
-      if (eurPair) {
-        eurPair.price = forexQuotes.EURUSD.close;
-        eurPair.change24h = forexQuotes.EURUSD.change;
-        eurPair.high24h = forexQuotes.EURUSD.high;
-        eurPair.low24h = forexQuotes.EURUSD.low;
-      }
-    }
-    if (forexQuotes.GBPUSD) {
-      const gbpPair = pairs.find(p => p.symbol === 'GBPUSD');
-      if (gbpPair) {
-        gbpPair.price = forexQuotes.GBPUSD.close;
-        gbpPair.change24h = forexQuotes.GBPUSD.change;
-        gbpPair.high24h = forexQuotes.GBPUSD.high;
-        gbpPair.low24h = forexQuotes.GBPUSD.low;
+    for (const cfg of FOREX_PAIRS_CONFIG) {
+      const q = forexQuotes[cfg.symbol];
+      if (!q) continue;
+      const targetPair = pairs.find(p => p.symbol === cfg.symbol);
+      if (targetPair) {
+        targetPair.price = q.close;
+        targetPair.change24h = q.change;
+        targetPair.high24h = q.high;
+        targetPair.low24h = q.low;
       }
     }
   } catch (err) {
@@ -1164,19 +1274,19 @@ async function getLiveMarketPriceSnapshot(refreshCryptoIfStale = false) {
   }
 
   const goldPrice = oandaQuote ? oandaQuote.close : (cachedPairsResponse?.pairs[0]?.price || 3624.08);
-  const eurPrice = forexQuotes.EURUSD ? forexQuotes.EURUSD.close : (cachedPairsResponse?.pairs.find(p => p.symbol === 'EURUSD')?.price || 1.08846);
-  const gbpPrice = forexQuotes.GBPUSD ? forexQuotes.GBPUSD.close : (cachedPairsResponse?.pairs.find(p => p.symbol === 'GBPUSD')?.price || 1.30412);
-
   const priceMap: Record<string, number> = {
     XAUUSD: goldPrice,
-    EURUSD: eurPrice,
-    GBPUSD: gbpPrice,
     BTCUSDT: btcPrice,
     ETHUSDT: ethPrice,
     SOLUSDT: solPrice,
     BNBUSDT: bnbPrice,
     XRPUSDT: xrpPrice,
   };
+  for (const cfg of FOREX_PAIRS_CONFIG) {
+    priceMap[cfg.symbol] = forexQuotes[cfg.symbol]?.close
+      ?? cachedPairsResponse?.pairs.find(p => p.symbol === cfg.symbol)?.price
+      ?? cfg.defaultPrice;
+  }
 
   return { priceMap, oandaQuote, forexQuotes, changes, highs, lows, cryptoSource };
 }
@@ -1186,40 +1296,45 @@ app.get('/api/market/live-prices', async (req, res) => {
   try {
     const { priceMap, oandaQuote, forexQuotes, changes, highs, lows, cryptoSource } = await getLiveMarketPriceSnapshot(true);
 
+    const fxChanges: Record<string, number | undefined> = {};
+    const fxHighs: Record<string, number | undefined> = {};
+    const fxLows: Record<string, number | undefined> = {};
+    const fxSources: Record<string, string> = {};
+    for (const cfg of FOREX_PAIRS_CONFIG) {
+      const q = forexQuotes[cfg.symbol];
+      fxChanges[cfg.symbol] = q?.change;
+      fxHighs[cfg.symbol] = q?.high;
+      fxLows[cfg.symbol] = q?.low;
+      fxSources[cfg.symbol] = q?.source || 'fallback';
+    }
+
     res.json({
       success: true,
       timestamp: Date.now(),
       prices: priceMap,
       changes: {
         ...changes,
+        ...fxChanges,
         XAUUSD: oandaQuote?.change,
-        EURUSD: forexQuotes.EURUSD?.change,
-        GBPUSD: forexQuotes.GBPUSD?.change,
       },
       highs: {
         ...highs,
+        ...fxHighs,
         XAUUSD: oandaQuote?.high,
-        EURUSD: forexQuotes.EURUSD?.high,
-        GBPUSD: forexQuotes.GBPUSD?.high,
       },
       lows: {
         ...lows,
+        ...fxLows,
         XAUUSD: oandaQuote?.low,
-        EURUSD: forexQuotes.EURUSD?.low,
-        GBPUSD: forexQuotes.GBPUSD?.low,
       },
       sources: {
         XAUUSD: oandaQuote?.source || 'fallback',
-        EURUSD: forexQuotes.EURUSD?.source || 'fallback',
-        GBPUSD: forexQuotes.GBPUSD?.source || 'fallback',
+        ...fxSources,
         CRYPTO: cryptoSource,
       },
       bid: oandaQuote?.bid,
       ask: oandaQuote?.ask,
-      forex: {
-        EURUSD: forexQuotes.EURUSD,
-        GBPUSD: forexQuotes.GBPUSD,
-      }
+      forex: forexQuotes,
     });
   } catch (err) {
     res.status(500).json({ success: false, error: (err as Error).message });
@@ -4797,7 +4912,7 @@ app.post('/api/telegram/settings', (req, res) => {
     patch.minConfluence = body.minConfluence;
   }
   if ('scanPairs' in body) {
-    if (!Array.isArray(body.scanPairs) || body.scanPairs.length === 0 || body.scanPairs.length > 10) {
+    if (!Array.isArray(body.scanPairs) || body.scanPairs.length === 0 || body.scanPairs.length > 15) {
       return res.status(400).json({ ok: false, error: 'لیست scanPairs معتبر نیست.' });
     }
     patch.scanPairs = body.scanPairs;

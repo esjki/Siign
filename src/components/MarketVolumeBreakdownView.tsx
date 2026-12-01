@@ -331,6 +331,11 @@ export const MarketVolumeBreakdownView: React.FC<MarketVolumeBreakdownViewProps>
               <option value="XAUUSD">انس طلا (XAUUSD)</option>
               <option value="EURUSD">یورو / دلار (EURUSD)</option>
               <option value="GBPUSD">پوند / دلار (GBPUSD)</option>
+              <option value="USDJPY">دلار / ین ژاپن (USDJPY)</option>
+              <option value="AUDUSD">دلار استرالیا / دلار (AUDUSD)</option>
+              <option value="USDCAD">دلار آمریکا / دلار کانادا (USDCAD)</option>
+              <option value="USDCHF">دلار / فرانک سوئیس (USDCHF)</option>
+              <option value="EURJPY">یورو / ین ژاپن (EURJPY)</option>
               <option value="BTCUSDT">بیت‌کوین (BTCUSDT)</option>
               <option value="ETHUSDT">اتریوم (ETHUSDT)</option>
               <option value="SOLUSDT">سولانا (SOLUSDT)</option>

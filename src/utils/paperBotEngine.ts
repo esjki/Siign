@@ -6,6 +6,7 @@ import {
   ScalpSignal,
   TradingPairInfo,
 } from '../types';
+import { isForexSymbol, getPairPrecision } from './signalEngine';
 
 export const DEFAULT_BOT_CONFIG: PaperTradingBotConfig = {
   autoPilotEnabled: true,
@@ -18,7 +19,7 @@ export const DEFAULT_BOT_CONFIG: PaperTradingBotConfig = {
   trailingStopEnabled: true,
   autoNewsFilter: true,
   soundAlertsEnabled: true,
-  selectedPairs: ['XAUUSD', 'EURUSD', 'GBPUSD', 'BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
+  selectedPairs: ['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'EURJPY', 'BTCUSDT', 'ETHUSDT'],
   minConfluenceScore: 78,
   strictSniperMode: true,
   requireMtfAlignment: true,
@@ -351,7 +352,7 @@ export function evaluateAutoPilotEntry(
   if (guard.blocked) return null;
 
   const side: 'LONG' | 'SHORT' = isBuy ? 'LONG' : 'SHORT';
-  const precision = pair.precision ?? (signal.pair === 'EURUSD' || signal.pair === 'GBPUSD' ? 5 : 2);
+  const precision = pair.precision ?? getPairPrecision(signal.pair, signal.entryPrice || signal.currentPrice);
   const entryPrice = Number((signal.entryPrice || signal.currentPrice).toFixed(precision));
   const stopLoss = Number(signal.stopLoss.toFixed(precision));
   const takeProfit1 = Number(signal.tp1.toFixed(precision));
@@ -366,7 +367,7 @@ export function evaluateAutoPilotEntry(
   const marginUsd = Number(Math.max(1, positionSizeUsd / config.leverage).toFixed(2));
 
   const isGold = signal.pair === 'XAUUSD' || signal.pair.includes('GOLD');
-  const isForex = signal.pair === 'EURUSD' || signal.pair === 'GBPUSD';
+  const isForex = isForexSymbol(signal.pair);
   const rawUnits = entryPrice > 0 ? positionSizeUsd / entryPrice : 0;
   const lotQuantity = isGold
     ? Number((rawUnits / 100).toFixed(2))
@@ -417,7 +418,7 @@ export function updatePositionsOnPriceTick(
   for (const pos of positions) {
     const curPrice = updatedPrices[pos.symbol] ?? pos.currentPrice;
     const isLong = pos.side === 'LONG';
-    const precision = pos.symbol === 'EURUSD' || pos.symbol === 'GBPUSD' ? 5 : pos.entryPrice < 5 ? 4 : 2;
+    const precision = getPairPrecision(pos.symbol, pos.entryPrice);
     const roundP = (v: number) => Number(v.toFixed(precision));
 
     // Calculate live unrealized PnL

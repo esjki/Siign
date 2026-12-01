@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Candle, ScalpSignal, RiskManagementSettings } from '../types';
 import { ShieldCheck, ShieldAlert, Sparkles, CheckCircle2, XCircle, ArrowUpRight, ArrowDownRight, Target, AlertTriangle, Scale, RefreshCw, Send } from 'lucide-react';
 import { MarketSentimentHeatmap } from './MarketSentimentHeatmap';
+import { isForexSymbol, getPairPrecision } from '../utils/signalEngine';
 
 interface SignalCardProps {
   signal: ScalpSignal | null;
@@ -58,8 +59,10 @@ export const SignalCard: React.FC<SignalCardProps> = ({
   const isWait = signal.type === 'WAIT_CHOPPY';
   const isNewsTrap = signal.type === 'HIGH_RISK_NEWS';
 
+  const isForex = isForexSymbol(signal.pair);
+  const pricePrefix = isForex ? '' : '$';
   const formatPrice = (val: number) => {
-    const decimals = val < 5 ? (signal.pair === 'EURUSD' || signal.pair === 'GBPUSD' ? 5 : 4) : 2;
+    const decimals = getPairPrecision(signal.pair, val);
     return val.toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
   };
 
@@ -148,11 +151,11 @@ export const SignalCard: React.FC<SignalCardProps> = ({
             <Target className="w-3 h-3 text-[#4299e1]" />
             نقطه ورود دقیق
           </span>
-          <span className="font-mono font-black text-base sm:text-lg text-white mt-1">
-            ${formatPrice(signal.entryPrice)}
+          <span className="font-mono font-black text-base sm:text-lg text-white mt-1" dir="ltr">
+            {pricePrefix}{formatPrice(signal.entryPrice)}
           </span>
-          <span className="text-[10px] text-[#718096] font-mono">
-            محدوده: ${formatPrice(signal.entryRange[0])}
+          <span className="text-[10px] text-[#718096] font-mono" dir="ltr">
+            محدوده: {pricePrefix}{formatPrice(signal.entryRange[0])}
           </span>
         </div>
 
@@ -162,8 +165,8 @@ export const SignalCard: React.FC<SignalCardProps> = ({
             <ShieldAlert className="w-3 h-3 text-[#f56565]" />
             حد ضرر (Stop Loss)
           </span>
-          <span className="font-mono font-black text-base sm:text-lg text-[#f56565] mt-1">
-            ${formatPrice(signal.stopLoss)}
+          <span className="font-mono font-black text-base sm:text-lg text-[#f56565] mt-1" dir="ltr">
+            {pricePrefix}{formatPrice(signal.stopLoss)}
           </span>
           <span className="text-[10px] text-[#f56565]/80 font-mono">
             ریسک: {(Math.abs(signal.entryPrice - signal.stopLoss) / signal.entryPrice * 100).toFixed(2)}%
@@ -176,8 +179,8 @@ export const SignalCard: React.FC<SignalCardProps> = ({
             <CheckCircle2 className="w-3 h-3 text-[#48bb78]" />
             تارگت اول (TP 1)
           </span>
-          <span className="font-mono font-black text-base sm:text-lg text-[#48bb78] mt-1">
-            ${formatPrice(signal.tp1)}
+          <span className="font-mono font-black text-base sm:text-lg text-[#48bb78] mt-1" dir="ltr">
+            {pricePrefix}{formatPrice(signal.tp1)}
           </span>
           <span className="text-[10px] text-[#48bb78]/80 font-mono">
             سود: +{(Math.abs(signal.tp1 - signal.entryPrice) / signal.entryPrice * 100).toFixed(2)}%
@@ -190,8 +193,8 @@ export const SignalCard: React.FC<SignalCardProps> = ({
             <Scale className="w-3 h-3 text-[#48bb78]" />
             تارگت دوم (TP 2)
           </span>
-          <span className="font-mono font-black text-base sm:text-lg text-[#48bb78] mt-1">
-            ${formatPrice(signal.tp2)}
+          <span className="font-mono font-black text-base sm:text-lg text-[#48bb78] mt-1" dir="ltr">
+            {pricePrefix}{formatPrice(signal.tp2)}
           </span>
           <span className="text-[10px] text-[#4299e1] font-mono font-bold">
             R:R = 1 : {signal.riskRewardRatio}

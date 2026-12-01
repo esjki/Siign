@@ -25,7 +25,7 @@ import { TopTradersLiveFeed } from './components/TopTradersLiveFeed';
 import { AutoTradingBotWidget } from './components/AutoTradingBotWidget';
 import { PoliticalDisclosuresPanel, PoliticalDisclosureItem } from './components/PoliticalDisclosuresPanel';
 import { MarketVolumeFlow } from './components/MarketVolumeFlow';
-import { generate1MinuteSignal } from './utils/signalEngine';
+import { generate1MinuteSignal, isForexSymbol, getPairPrecision } from './utils/signalEngine';
 import { computeAllIndicators } from './utils/indicators';
 import { playSignalSound } from './utils/audioAlerts';
 import {
@@ -42,6 +42,11 @@ const INITIAL_PAIRS: TradingPairInfo[] = [
   { symbol: 'XAUUSD', displayName: 'Gold Spot (OANDA / TradingView)', baseAsset: 'XAU', quoteAsset: 'USD', price: 3624.08, change24h: -0.75, high24h: 3696.27, low24h: 3592.78, volume24h: 2850000000, precision: 2, category: 'COMMODITY' },
   { symbol: 'EURUSD', displayName: 'یورو / دلار (EUR/USD)', baseAsset: 'EUR', quoteAsset: 'USD', price: 1.08846, change24h: -0.44, high24h: 1.09401, low24h: 1.08615, volume24h: 6850000000, precision: 5, category: 'FOREX' },
   { symbol: 'GBPUSD', displayName: 'پوند / دلار (GBP/USD)', baseAsset: 'GBP', quoteAsset: 'USD', price: 1.30412, change24h: -0.41, high24h: 1.31064, low24h: 1.30132, volume24h: 5200000000, precision: 5, category: 'FOREX' },
+  { symbol: 'USDJPY', displayName: 'دلار / ین ژاپن (USD/JPY)', baseAsset: 'USD', quoteAsset: 'JPY', price: 160.058, change24h: 0.32, high24h: 160.850, low24h: 159.420, volume24h: 6100000000, precision: 3, category: 'FOREX' },
+  { symbol: 'AUDUSD', displayName: 'دلار استرالیا / دلار (AUD/USD)', baseAsset: 'AUD', quoteAsset: 'USD', price: 0.66280, change24h: 0.18, high24h: 0.66650, low24h: 0.65980, volume24h: 3400000000, precision: 5, category: 'FOREX' },
+  { symbol: 'USDCAD', displayName: 'دلار آمریکا / دلار کانادا (USD/CAD)', baseAsset: 'USD', quoteAsset: 'CAD', price: 1.42755, change24h: 0.21, high24h: 1.43180, low24h: 1.42240, volume24h: 3100000000, precision: 5, category: 'FOREX' },
+  { symbol: 'USDCHF', displayName: 'دلار / فرانک سوئیس (USD/CHF)', baseAsset: 'USD', quoteAsset: 'CHF', price: 0.84792, change24h: -0.15, high24h: 0.85140, low24h: 0.84520, volume24h: 2600000000, precision: 5, category: 'FOREX' },
+  { symbol: 'EURJPY', displayName: 'یورو / ین ژاپن (EUR/JPY)', baseAsset: 'EUR', quoteAsset: 'JPY', price: 173.760, change24h: -0.12, high24h: 174.450, low24h: 173.120, volume24h: 2900000000, precision: 3, category: 'FOREX' },
   { symbol: 'BTCUSDT', displayName: 'Bitcoin', baseAsset: 'BTC', quoteAsset: 'USDT', price: 58930.0, change24h: -0.92, high24h: 60652.0, low24h: 57873.0, volume24h: 3840000000, precision: 2, category: 'CRYPTO' },
   { symbol: 'ETHUSDT', displayName: 'Ethereum', baseAsset: 'ETH', quoteAsset: 'USDT', price: 1654.2, change24h: 0.82, high24h: 1691.3, low24h: 1618.2, volume24h: 1920000000, precision: 2, category: 'CRYPTO' },
   { symbol: 'SOLUSDT', displayName: 'Solana', baseAsset: 'SOL', quoteAsset: 'USDT', price: 71.78, change24h: 1.88, high24h: 72.48, low24h: 69.74, volume24h: 1240000000, precision: 2, category: 'CRYPTO' },
@@ -272,7 +277,7 @@ export default function App() {
     const marginUsd = Number((positionSizeUsd / botConfig.leverage).toFixed(2));
 
     const isGold = selectedPair.symbol === 'XAUUSD' || selectedPair.symbol.includes('GOLD');
-    const isForex = selectedPair.symbol === 'EURUSD' || selectedPair.symbol === 'GBPUSD';
+    const isForex = isForexSymbol(selectedPair.symbol);
     const rawUnits = positionSizeUsd / entryPrice;
     const lotQuantity = isGold
       ? Number((rawUnits / 100).toFixed(2))
@@ -443,7 +448,7 @@ export default function App() {
           const serverPriceSource = String(data.priceSource || data.source || '');
           const exactSpot = getLivePriceStream().getExactSpotPrice(symbol);
           let nextCandles: Candle[] = data.candles;
-          const decimals = symbol === 'EURUSD' || symbol === 'GBPUSD' ? 5 : symbol === 'XRPUSDT' ? 4 : 2;
+          const decimals = getPairPrecision(symbol, nextCandles[nextCandles.length - 1]?.close || 0);
 
           if (!serverPriceSource.includes('OANDA') && exactSpot !== null) {
             const serverLast = nextCandles[nextCandles.length - 1].close;
@@ -531,7 +536,7 @@ export default function App() {
       const totalOffsetTick = (isGoldTick && (currentMt.enabled || currentMt.offset !== 0 || currentMt.priceMode !== 'MID'))
         ? (currentMt.offset + spreadAdjTick)
         : 0;
-      const calibratedTickPrice = Number((tick.price + totalOffsetTick).toFixed(tick.symbol === 'EURUSD' || tick.symbol === 'GBPUSD' ? 5 : tick.price < 5 ? 4 : 2));
+      const calibratedTickPrice = Number((tick.price + totalOffsetTick).toFixed(getPairPrecision(tick.symbol, tick.price)));
 
       // 2. Update Paper Bot open positions across ALL symbols on every tick
       setBotPositions(prevPositions => {
@@ -883,7 +888,7 @@ export default function App() {
     const positionSizeUsd = Math.min(botConfig.balance * botConfig.leverage, riskBudgetUsd / slDeltaPercent);
     const marginUsd = Number((positionSizeUsd / botConfig.leverage).toFixed(2));
     const isGold = item.symbol === 'XAUUSD';
-    const isForex = item.symbol === 'EURUSD' || item.symbol === 'GBPUSD';
+    const isForex = isForexSymbol(item.symbol);
     const rawUnits = positionSizeUsd / item.entryPrice;
     const lotQuantity = isGold
       ? Number((rawUnits / 100).toFixed(2))

@@ -156,9 +156,17 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     const width = Math.max(320, dimensions.width);
     const height = Math.max(340, dimensions.height);
 
-    const isForexPair = pairName.includes('EUR') || pairName.includes('GBP');
+    const isJpyPair = pairName.includes('JPY');
+    const isNonJpyForex = !isJpyPair && (
+      pairName.includes('EUR') ||
+      pairName.includes('GBP') ||
+      pairName.includes('AUD') ||
+      pairName.includes('CAD') ||
+      pairName.includes('CHF')
+    );
     const formatPriceWithPrecision = (p: number) => {
-      if (isForexPair || (p > 0.5 && p < 3)) return p.toFixed(5);
+      if (isJpyPair) return p.toFixed(3);
+      if (isNonJpyForex || (p > 0.5 && p < 3)) return p.toFixed(5);
       if (p >= 1000) return p.toFixed(2);
       if (p >= 10) return p.toFixed(3);
       return p.toFixed(4);
@@ -532,7 +540,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       // High marker pill
       const highX = highestCandleIdx * candleSpacing + candleSpacing / 2;
       const highY = priceToY(highestCandleVal);
-      const highLabel = `سقف: ${highestCandleVal.toFixed(highestCandleVal >= 100 ? 2 : 4)}`;
+      const highLabel = `سقف: ${formatPriceWithPrecision(highestCandleVal)}`;
       
       ctx.font = 'bold 10px JetBrains Mono, monospace';
       const highTextW = ctx.measureText(highLabel).width + 8;
@@ -551,7 +559,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       // Low marker pill
       const lowX = lowestCandleIdx * candleSpacing + candleSpacing / 2;
       const lowY = priceToY(lowestCandleVal);
-      const lowLabel = `کف: ${lowestCandleVal.toFixed(lowestCandleVal >= 100 ? 2 : 4)}`;
+      const lowLabel = `کف: ${formatPriceWithPrecision(lowestCandleVal)}`;
       const lowTextW = ctx.measureText(lowLabel).width + 8;
       const lowPillX = Math.max(4, Math.min(chartWidth - lowTextW - 4, lowX - lowTextW / 2));
 
@@ -586,7 +594,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         ctx.fillStyle = '#0f172a';
         ctx.font = 'bold 10px JetBrains Mono, monospace';
         ctx.textAlign = 'left';
-        ctx.fillText(`${label} ${price.toFixed(price >= 100 ? 1 : 2)}`, chartWidth + 5, y + 4);
+        ctx.fillText(`${label} ${formatPriceWithPrecision(price)}`, chartWidth + 5, y + 4);
       };
 
       // Clean reference lines WITHOUT washing out candles with big colored blocks
@@ -1242,12 +1250,12 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         <div className="flex items-center gap-3 text-[11px] font-bold">
           {showEma && inspectedEma9 && (
             <div className="flex items-center gap-2">
-              <span className="text-[#38bdf8]">EMA9: {inspectedEma9.toFixed(1)}</span>
-              <span className="text-[#fb923c]">EMA21: {inspectedEma21?.toFixed(1)}</span>
+              <span className="text-[#38bdf8]">EMA9: {inspectedEma9.toFixed(pairName.includes('JPY') ? 3 : inspectedEma9 < 5 ? 5 : 1)}</span>
+              <span className="text-[#fb923c]">EMA21: {inspectedEma21?.toFixed(pairName.includes('JPY') ? 3 : (inspectedEma21 ?? 0) < 5 ? 5 : 1)}</span>
             </div>
           )}
           {showVwap && inspectedVwap && (
-            <span className="text-[#eab308]">VWAP: {inspectedVwap.toFixed(2)}</span>
+            <span className="text-[#eab308]">VWAP: {inspectedVwap.toFixed(pairName.includes('JPY') ? 3 : inspectedVwap < 5 ? 5 : 2)}</span>
           )}
           {showRsiSubplot && inspectedRsi && (
             <span className="text-[#c084fc]">RSI: {inspectedRsi.toFixed(1)}</span>

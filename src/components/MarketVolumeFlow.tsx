@@ -405,13 +405,18 @@ export const MarketVolumeFlow: React.FC<MarketVolumeFlowProps> = ({
               }}
               className="bg-transparent text-white text-xs outline-none cursor-pointer pr-1"
             >
-              <option value="ALL" className="bg-[#121927]">کل بازار (تلفیق ۶ نماد اصلی)</option>
+              <option value="ALL" className="bg-[#121927]">کل بازار (تلفیق نمادهای اصلی)</option>
               <option value="XAUUSD" className="bg-[#121927]">انس طلا (XAUUSD)</option>
+              <option value="EURUSD" className="bg-[#121927]">یورو / دلار (EURUSD)</option>
+              <option value="GBPUSD" className="bg-[#121927]">پوند / دلار (GBPUSD)</option>
+              <option value="USDJPY" className="bg-[#121927]">دلار / ین ژاپن (USDJPY)</option>
+              <option value="AUDUSD" className="bg-[#121927]">دلار استرالیا / دلار (AUDUSD)</option>
+              <option value="USDCAD" className="bg-[#121927]">دلار آمریکا / دلار کانادا (USDCAD)</option>
+              <option value="USDCHF" className="bg-[#121927]">دلار / فرانک سوئیس (USDCHF)</option>
+              <option value="EURJPY" className="bg-[#121927]">یورو / ین ژاپن (EURJPY)</option>
               <option value="BTCUSDT" className="bg-[#121927]">بیت‌کوین (BTCUSDT)</option>
               <option value="ETHUSDT" className="bg-[#121927]">اتریوم (ETHUSDT)</option>
               <option value="SOLUSDT" className="bg-[#121927]">سولانا (SOLUSDT)</option>
-              <option value="EURUSD" className="bg-[#121927]">یورو / دلار (EURUSD)</option>
-              <option value="GBPUSD" className="bg-[#121927]">پوند / دلار (GBPUSD)</option>
             </select>
           </div>
 

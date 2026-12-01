@@ -15,6 +15,7 @@ import {
   FlaskConical,
 } from 'lucide-react';
 import { ScalpSignal, TradingPairInfo } from '../types';
+import { isForexSymbol, getPairPrecision } from '../utils/signalEngine';
 
 interface TelegramTrackedSignal {
   id: string;
@@ -291,12 +292,24 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-[#94a3b8] text-[11px]">نماد تست:</span>
             <div className="flex items-center gap-1 flex-wrap font-mono">
-              {['XAUUSD', 'BTCUSDT', 'ETHUSDT', 'EURUSD', 'GBPUSD', 'SOLUSDT'].map(sym => (
+              {(status?.allowedPairs || [
+                'XAUUSD',
+                'EURUSD',
+                'GBPUSD',
+                'USDJPY',
+                'AUDUSD',
+                'USDCAD',
+                'USDCHF',
+                'EURJPY',
+                'BTCUSDT',
+                'ETHUSDT',
+                'SOLUSDT',
+              ]).map(sym => (
                 <button
                   key={sym}
                   type="button"
                   onClick={() => setTestSymbol(sym)}
-                  className={`px-2.5 py-1 text-[11px] font-bold border transition-all cursor-pointer ${
+                  className={`px-2 py-1 text-[11px] font-bold border transition-all cursor-pointer ${
                     testSymbol === sym
                       ? 'bg-sky-600 text-white border-sky-400'
                       : 'bg-[#0b111b] text-[#94a3b8] border-[#243247] hover:text-white'
@@ -386,26 +399,31 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
               )}
             </div>
 
-            {testResult.ok && testResult.entryPrice !== undefined && (
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-emerald-500/20 font-mono text-[11px]" dir="ltr">
-                <div className="bg-[#0a131f] px-2.5 py-1.5 border border-emerald-500/30">
-                  <span className="text-[#94a3b8] block text-[10px]">Entry ({testResult.symbol})</span>
-                  <strong className="text-white">${testResult.entryPrice}</strong>
+            {testResult.ok && testResult.entryPrice !== undefined && (() => {
+              const pfx = isForexSymbol(testResult.symbol) ? '' : '$';
+              const dec = getPairPrecision(testResult.symbol, testResult.entryPrice);
+              const fmt = (val?: number) => val !== undefined ? `${pfx}${val.toFixed(dec)}` : '—';
+              return (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-emerald-500/20 font-mono text-[11px]" dir="ltr">
+                  <div className="bg-[#0a131f] px-2.5 py-1.5 border border-emerald-500/30">
+                    <span className="text-[#94a3b8] block text-[10px]">Entry ({testResult.symbol})</span>
+                    <strong className="text-white">{fmt(testResult.entryPrice)}</strong>
+                  </div>
+                  <div className="bg-[#0a131f] px-2.5 py-1.5 border border-rose-500/30">
+                    <span className="text-rose-400 block text-[10px]">Test SL</span>
+                    <strong className="text-rose-300">{fmt(testResult.stopLoss)}</strong>
+                  </div>
+                  <div className="bg-[#0a131f] px-2.5 py-1.5 border border-emerald-500/30">
+                    <span className="text-emerald-400 block text-[10px]">Test TP1</span>
+                    <strong className="text-emerald-300">{fmt(testResult.tp1)}</strong>
+                  </div>
+                  <div className="bg-[#0a131f] px-2.5 py-1.5 border border-cyan-500/30">
+                    <span className="text-cyan-400 block text-[10px]">Test TP2</span>
+                    <strong className="text-cyan-300">{fmt(testResult.tp2)}</strong>
+                  </div>
                 </div>
-                <div className="bg-[#0a131f] px-2.5 py-1.5 border border-rose-500/30">
-                  <span className="text-rose-400 block text-[10px]">Test SL</span>
-                  <strong className="text-rose-300">${testResult.stopLoss}</strong>
-                </div>
-                <div className="bg-[#0a131f] px-2.5 py-1.5 border border-emerald-500/30">
-                  <span className="text-emerald-400 block text-[10px]">Test TP1</span>
-                  <strong className="text-emerald-300">${testResult.tp1}</strong>
-                </div>
-                <div className="bg-[#0a131f] px-2.5 py-1.5 border border-cyan-500/30">
-                  <span className="text-cyan-400 block text-[10px]">Test TP2</span>
-                  <strong className="text-cyan-300">${testResult.tp2}</strong>
-                </div>
-              </div>
-            )}
+              );
+            })()}
           </div>
         )}
       </div>
@@ -574,18 +592,10 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
             />
           </label>
 
-          <label className="flex items-center justify-between p-2.5 bg-[#0e141f] border border-[#222f42] cursor-pointer">
-            <div className="flex flex-col">
-              <span className="font-bold text-white">هشدار معاملات سنگین نهنگ‌ها و ولت WLFI</span>
-              <span className="text-[10px] text-[#94a3b8]">ارسال تراکنش‌های بالای $2.5M و حرکت‌های خانواده ترامپ</span>
-            </div>
-            <input
-              type="checkbox"
-              checked={Boolean(status?.settings.autoWhaleBroadcast)}
-              onChange={(e) => updateSettings({ autoWhaleBroadcast: e.target.checked })}
-              className="w-4 h-4 accent-amber-400"
-            />
-          </label>
+          <div className="px-3 py-2 bg-[#0e141f] border border-sky-500/30 text-[11px] text-[#94a3b8] flex items-center justify-between">
+            <span>حالت پیام‌رسانی ربات تلگرام:</span>
+            <strong className="text-sky-300">فقط سیگنال‌های ۲۴/۷ و گزارش TP/SL (رادار نهنگ غیرفعال ✅)</strong>
+          </div>
 
           <div>
             <div className="flex items-center justify-between text-[11px] mb-1.5">

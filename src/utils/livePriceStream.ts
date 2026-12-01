@@ -16,6 +16,16 @@ export interface LiveMarketTick {
 
 export type ConnectionStatus = 'CONNECTED' | 'CONNECTING' | 'RECONNECTING' | 'OFFLINE';
 
+const FOREX_STREAM_DECIMALS: Record<string, number> = {
+  EURUSD: 5,
+  GBPUSD: 5,
+  USDJPY: 3,
+  AUDUSD: 5,
+  USDCAD: 5,
+  USDCHF: 5,
+  EURJPY: 3,
+};
+
 export class LivePriceStreamEngine {
   private ws: WebSocket | null = null;
   private onTickCallbacks: Set<(tick: LiveMarketTick) => void> = new Set();
@@ -30,6 +40,11 @@ export class LivePriceStreamEngine {
     ['XAUUSD', 3624.08],
     ['EURUSD', 1.08846],
     ['GBPUSD', 1.30412],
+    ['USDJPY', 160.058],
+    ['AUDUSD', 0.66280],
+    ['USDCAD', 1.42755],
+    ['USDCHF', 0.84792],
+    ['EURJPY', 173.760],
     ['BTCUSDT', 58930.0],
     ['ETHUSDT', 1654.2],
     ['SOLUSDT', 71.78],
@@ -232,15 +247,22 @@ export class LivePriceStreamEngine {
 
             const sources: Record<string, string> = data.sources || {};
             const needsDirectXau = !String(sources.XAUUSD || '').includes('OANDA');
-            const needsDirectEur = !String(sources.EURUSD || '').includes('OANDA');
-            const needsDirectGbp = !String(sources.GBPUSD || '').includes('OANDA');
+            const fxSyms = Object.keys(FOREX_STREAM_DECIMALS);
 
             // If server IP (e.g. Render) was blocked by TradingView, browser fetches exact OANDA quote via CORS GET directly
-            const [directXau, directEur, directGbp] = await Promise.all([
+            const [directXau, ...directFxList] = await Promise.all([
               needsDirectXau ? this.fetchDirectOandaBrowser('OANDA:XAUUSD', 'XAUUSD', 2) : Promise.resolve(null),
-              needsDirectEur ? this.fetchDirectOandaBrowser('OANDA:EURUSD', 'EURUSD', 5) : Promise.resolve(null),
-              needsDirectGbp ? this.fetchDirectOandaBrowser('OANDA:GBPUSD', 'GBPUSD', 5) : Promise.resolve(null),
+              ...fxSyms.map((sym) =>
+                !String(sources[sym] || '').includes('OANDA')
+                  ? this.fetchDirectOandaBrowser(`OANDA:${sym}`, sym, FOREX_STREAM_DECIMALS[sym])
+                  : Promise.resolve(null)
+              ),
             ]);
+
+            const directFxMap: Record<string, { price: number; change24h?: number; high24h?: number; low24h?: number } | null> = {};
+            fxSyms.forEach((sym, i) => {
+              directFxMap[sym] = directFxList[i];
+            });
 
             if (!needsDirectXau && typeof data.prices['XAUUSD'] === 'number') {
               this.oandaDirectOverrides.set('XAUUSD', { price: data.prices['XAUUSD'], ts: now });
@@ -265,10 +287,10 @@ export class LivePriceStreamEngine {
             // Broadcast backend/OANDA prices for Forex (always authoritative) and any crypto without fresh WS updates
             Object.entries(data.prices).forEach(([sym, serverPrice]) => {
               if (sym === 'XAUUSD' || typeof serverPrice !== 'number' || !Number.isFinite(serverPrice)) return;
-              const directFx = sym === 'EURUSD' ? directEur : sym === 'GBPUSD' ? directGbp : null;
+              const directFx = directFxMap[sym] ?? null;
               const price = directFx?.price ?? serverPrice;
               const lastWs = this.lastWsTickAt.get(sym) || 0;
-              const isForexPair = sym === 'EURUSD' || sym === 'GBPUSD';
+              const isForexPair = Boolean(FOREX_STREAM_DECIMALS[sym]);
               if (isForexPair || now - lastWs > 4000) {
                 this.lastPrices.set(sym, price);
                 const ch = directFx?.change24h ?? data?.changes?.[sym];

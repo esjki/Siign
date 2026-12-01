@@ -8,6 +8,7 @@ import {
   TraderPastTrade,
   MarketVolumeBreakdown
 } from '../types';
+import { isForexSymbol } from '../utils/signalEngine';
 import { 
   Activity, 
   TrendingUp, 
@@ -353,7 +354,7 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
       if (filterMode === 'XAUUSD' && t.symbol !== 'XAUUSD') return false;
       if (filterMode === 'EURUSD' && t.symbol !== 'EURUSD') return false;
       if (filterMode === 'GBPUSD' && t.symbol !== 'GBPUSD') return false;
-      if (filterMode === 'CRYPTO' && (t.symbol === 'XAUUSD' || t.symbol === 'EURUSD' || t.symbol === 'GBPUSD')) return false;
+      if (filterMode === 'CRYPTO' && (t.symbol === 'XAUUSD' || isForexSymbol(t.symbol))) return false;
       if (pastOutcomeFilter !== 'ALL' && t.outcome !== pastOutcomeFilter) return false;
       if (traderFilterId !== 'ALL' && t.traderId !== traderFilterId) return false;
       if (pastTradeSearch.trim() !== '') {

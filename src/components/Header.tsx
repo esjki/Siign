@@ -145,15 +145,23 @@ export const Header: React.FC<HeaderProps> = ({
             {pairs.map((p) => {
               const active = p.symbol === selectedPair.symbol;
               const isGold = p.symbol === 'XAUUSD';
-              const isForex = p.category === 'FOREX' || p.symbol === 'EURUSD' || p.symbol === 'GBPUSD';
-              const isEur = p.symbol === 'EURUSD';
-              const isGbp = p.symbol === 'GBPUSD';
+              const isForex = p.category === 'FOREX' || ['EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'EURJPY'].includes(p.symbol);
+              const fxFlags: Record<string, string> = {
+                EURUSD: '🇪🇺',
+                GBPUSD: '🇬🇧',
+                USDJPY: '🇯🇵',
+                AUDUSD: '🇦🇺',
+                USDCAD: '🇨🇦',
+                USDCHF: '🇨🇭',
+                EURJPY: '🇪🇺',
+              };
+              const flagEmoji = fxFlags[p.symbol];
               return (
                 <button
                   key={p.symbol}
                   id={`pair-btn-${p.symbol}`}
                   onClick={() => onSelectPair(p)}
-                  className={`px-2 py-1 text-[11px] font-bold font-mono transition-all flex items-center gap-1 border whitespace-nowrap cursor-pointer ${
+                  className={`shrink-0 px-2 py-1 text-[11px] font-bold font-mono transition-all flex items-center gap-1 border whitespace-nowrap cursor-pointer ${
                     active
                       ? isGold
                         ? 'bg-[#ed8936] text-[#0f1115] border-[#ed8936] font-black'
@@ -168,8 +176,7 @@ export const Header: React.FC<HeaderProps> = ({
                   }`}
                 >
                   {isGold && <Award className="w-3 h-3 shrink-0" />}
-                  {isEur && <span className="text-[11px] leading-none">🇪🇺</span>}
-                  {isGbp && <span className="text-[11px] leading-none">🇬🇧</span>}
+                  {flagEmoji && <span className="text-[11px] leading-none">{flagEmoji}</span>}
                   <span>{isGold ? 'XAUUSD' : `${p.baseAsset}/${p.quoteAsset}`}</span>
                   <span className={`text-[10px] ${active && isGold ? 'text-[#0f1115]' : active ? 'text-white' : p.change24h >= 0 ? 'text-[#48bb78]' : 'text-[#f56565]'}`}>
                     {p.change24h >= 0 ? '+' : ''}{p.change24h.toFixed(1)}%

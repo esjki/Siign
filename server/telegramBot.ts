@@ -56,7 +56,28 @@ export interface TelegramServiceDeps {
   getWhales: () => Promise<TelegramWhaleSummary[]>;
 }
 
-const ALLOWED_SCAN_PAIRS = ['XAUUSD', 'EURUSD', 'GBPUSD', 'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT'] as const;
+const ALLOWED_SCAN_PAIRS = [
+  'XAUUSD',
+  'EURUSD',
+  'GBPUSD',
+  'USDJPY',
+  'AUDUSD',
+  'USDCAD',
+  'USDCHF',
+  'EURJPY',
+  'BTCUSDT',
+  'ETHUSDT',
+  'SOLUSDT',
+  'BNBUSDT',
+  'XRPUSDT',
+] as const;
+const FOREX_5_DECIMALS = new Set(['EURUSD', 'GBPUSD', 'AUDUSD', 'USDCAD', 'USDCHF']);
+const FOREX_3_DECIMALS = new Set(['USDJPY', 'EURJPY']);
+
+function isForexSymbol(symbol: string): boolean {
+  return FOREX_5_DECIMALS.has(symbol) || FOREX_3_DECIMALS.has(symbol);
+}
+
 const STATE_FILE_PATH = path.resolve(process.cwd(), '.telegram-bot-state.json');
 
 const DEFAULT_RISK_SETTINGS: RiskManagementSettings = {
@@ -86,11 +107,22 @@ function escapeHtml(text: string | number | undefined | null): string {
 
 function formatSymbolPrice(symbol: string, price: number): string {
   if (!Number.isFinite(price)) return '0';
-  const decimals = symbol === 'EURUSD' || symbol === 'GBPUSD' ? 5 : price < 5 ? 4 : 2;
+  const decimals = FOREX_3_DECIMALS.has(symbol)
+    ? 3
+    : FOREX_5_DECIMALS.has(symbol)
+      ? 5
+      : price < 5
+        ? 4
+        : 2;
   return price.toLocaleString('en-US', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
   });
+}
+
+function formatSymbolDisplayPrice(symbol: string, price: number): string {
+  const formatted = formatSymbolPrice(symbol, price);
+  return isForexSymbol(symbol) ? formatted : `$${formatted}`;
 }
 
 function formatDurationFa(ms: number): string {
@@ -121,9 +153,9 @@ class Telegram247Service {
   private settings: TelegramScannerSettings = {
     autoSignalBroadcast: true,
     autoOutcomeUpdates: true,
-    autoWhaleBroadcast: true,
+    autoWhaleBroadcast: false,
     minConfluence: 78,
-    scanPairs: ['XAUUSD', 'EURUSD', 'GBPUSD', 'BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
+    scanPairs: ['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'EURJPY', 'BTCUSDT', 'ETHUSDT'],
   };
 
   private trackedSignals: TrackedTelegramSignal[] = [];
@@ -174,7 +206,7 @@ class Telegram247Service {
         const s = parsed.settings;
         if (typeof s.autoSignalBroadcast === 'boolean') this.settings.autoSignalBroadcast = s.autoSignalBroadcast;
         if (typeof s.autoOutcomeUpdates === 'boolean') this.settings.autoOutcomeUpdates = s.autoOutcomeUpdates;
-        if (typeof s.autoWhaleBroadcast === 'boolean') this.settings.autoWhaleBroadcast = s.autoWhaleBroadcast;
+        this.settings.autoWhaleBroadcast = false;
         if (typeof s.minConfluence === 'number' && s.minConfluence >= 65 && s.minConfluence <= 95) {
           this.settings.minConfluence = Math.round(s.minConfluence);
         }
@@ -234,9 +266,8 @@ class Telegram247Service {
       void this.checkTrackedOutcomes();
     }, 20 * 1000);
 
-    this.whaleTimer = setInterval(() => {
-      void this.scanAndBroadcastWhales();
-    }, 55 * 1000);
+    // Whale radar intentionally disabled so Telegram bot stays signals-only
+    this.whaleTimer = null;
 
     this.pushLog({
       kind: 'SYSTEM',
@@ -294,8 +325,7 @@ class Telegram247Service {
       await this.callTelegramApi('setMyCommands', {
         commands: [
           { command: 'start', description: 'فعال‌سازی دریافت سیگنال‌های ۲۴ ساعته' },
-          { command: 'signal', description: 'دریافت فوری سیگنال (مثال: /signal XAUUSD)' },
-          { command: 'whales', description: 'آخرین معاملات نهنگ‌ها و WLFI' },
+          { command: 'signal', description: 'دریافت فوری سیگنال (مثال: /signal XAUUSD یا USDJPY)' },
           { command: 'status', description: 'وضعیت اسکنر ۲۴ ساعته و سیگنال‌های باز' },
           { command: 'chatid', description: 'نمایش شناسه عددی Chat ID شما' },
           { command: 'alerts_on', description: 'روشن کردن هشدار خودکار' },
@@ -375,15 +405,23 @@ class Telegram247Service {
     return {
       inline_keyboard: [
         [
-          { text: '🥇 سیگنال طلا XAUUSD', callback_data: 'signal:XAUUSD' },
+          { text: '🥇 طلا XAUUSD', callback_data: 'signal:XAUUSD' },
           { text: '₿ بیت‌کوین BTCUSDT', callback_data: 'signal:BTCUSDT' },
         ],
         [
-          { text: '💎 اتریوم ETHUSDT', callback_data: 'signal:ETHUSDT' },
           { text: '💶 یورو EURUSD', callback_data: 'signal:EURUSD' },
+          { text: '💷 پوند GBPUSD', callback_data: 'signal:GBPUSD' },
         ],
         [
-          { text: '🐋 رادار نهنگ‌ها و WLFI', callback_data: 'action:whales' },
+          { text: '💴 ین USDJPY', callback_data: 'signal:USDJPY' },
+          { text: '🇦🇺 آزی AUDUSD', callback_data: 'signal:AUDUSD' },
+        ],
+        [
+          { text: '🇨🇦 کانادا USDCAD', callback_data: 'signal:USDCAD' },
+          { text: '🇨🇭 فرانک USDCHF', callback_data: 'signal:USDCHF' },
+        ],
+        [
+          { text: '🇪🇺🇯🇵 EURJPY', callback_data: 'signal:EURJPY' },
           { text: '🛡️ وضعیت ربات ۲۴/۷', callback_data: 'action:status' },
         ],
       ],
@@ -403,7 +441,11 @@ class Telegram247Service {
         const sym = data.replace('signal:', '').toUpperCase();
         await this.replyWithLiveSignal(chatId, sym);
       } else if (data === 'action:whales') {
-        await this.replyWithWhaleRadar(chatId);
+        await this.sendMessage(
+          chatId,
+          '📡 رادار نهنگ‌ها در ربات غیرفعال شده است و این ربات صرفاً سیگنال‌های معاملاتی زنده را ارسال می‌کند.',
+          this.buildQuickMenuKeyboard()
+        );
       } else if (data === 'action:status') {
         await this.replyWithStatus(chatId);
       }
@@ -429,10 +471,9 @@ class Telegram247Service {
       const welcome = [
         '🚀 <b>ربات سیگنال اسنایپر ۲۴ ساعته متصل شد!</b>',
         '',
-        'از این لحظه حتی زمانی که مرورگر شما بسته باشد، سرور ۲۴ ساعته بازارها را رصد کرده و موارد زیر را به صورت خودکار برای شما ارسال می‌کند:',
-        '• <b>سیگنال‌های دقیق ۱ دقیقه</b> (فیلترشده با سپر ضدضرر و MTF)',
+        'از این لحظه حتی زمانی که مرورگر شما بسته باشد، سرور ۲۴ ساعته بازارها را رصد کرده و فقط سیگنال‌های معاملاتی دقیق را برای شما ارسال می‌کند:',
+        '• <b>سیگنال‌های دقیق ۱ دقیقه</b> (طلا، جفت‌ارزهای اصلی فارکس و کریپتو — فیلترشده با سپر ضدضرر و MTF)',
         '• <b>اعلام لحظه‌ای تاچ شدن TP1 (ریسک‌فری)</b>، TP2 و حد ضرر',
-        '• <b>رادار نهنگ‌ها و ولت WLFI</b> در معاملات سنگین',
         '',
         `📊 جفت‌ارزهای تحت پایش ۲۴/۷: <code>${escapeHtml(this.settings.scanPairs.join(', '))}</code>`,
         `🛡️ حداقل انطباق فیلتر: <b>${this.settings.minConfluence}%</b>`,
@@ -475,7 +516,11 @@ class Telegram247Service {
     }
 
     if (cmd === '/whales') {
-      await this.replyWithWhaleRadar(chatId);
+      await this.sendMessage(
+        chatId,
+        '📡 رادار نهنگ‌ها در ربات غیرفعال شده است و این ربات صرفاً برای ارسال سیگنال‌های ۲۴ ساعته طلا، فارکس و کریپتو فعال است.',
+        this.buildQuickMenuKeyboard()
+      );
       return;
     }
 
@@ -501,7 +546,7 @@ class Telegram247Service {
     // Fallback quick help
     await this.sendMessage(
       chatId,
-      '🤖 از دکمه‌های زیر یا دستورات <code>/signal XAUUSD</code>، <code>/whales</code> و <code>/status</code> استفاده کنید:',
+      '🤖 از دکمه‌های زیر یا دستورات <code>/signal XAUUSD</code>، <code>/signal USDJPY</code> و <code>/status</code> استفاده کنید:',
       this.buildQuickMenuKeyboard()
     );
   }
@@ -530,44 +575,16 @@ class Telegram247Service {
     }
   }
 
-  private async replyWithWhaleRadar(chatId: string) {
-    if (!this.deps) return;
-    try {
-      const whales = (await this.deps.getWhales()).slice(0, 5);
-      if (whales.length === 0) {
-        await this.sendMessage(chatId, '🐋 هم‌اکنون تراکنش جدیدی در رادار نهنگ‌ها ثبت نشده است.');
-        return;
-      }
-
-      const lines = [
-        '🐋 <b>آخرین رصد نهنگ‌ها و اسمارت مانی (Live)</b>',
-        '',
-        ...whales.map((w, idx) => {
-          const sideEmoji = w.side === 'BUY' ? '🟢 خرید' : '🔴 فروش';
-          const amt = `$${Math.round(w.amountUsd).toLocaleString('en-US')}`;
-          const priceStr = formatSymbolPrice(w.symbol, w.price);
-          const walletTag = w.walletLabelFa ? ` (${escapeHtml(w.walletLabelFa)})` : '';
-          return `${idx + 1}. <b>${escapeHtml(w.symbol)}</b> | ${sideEmoji} | <b>${amt}</b> @ <code>$${priceStr}</code>\n   🏦 ${escapeHtml(w.whaleEntity)}${walletTag}`;
-        }),
-      ];
-
-      await this.sendMessage(chatId, lines.join('\n'), this.buildQuickMenuKeyboard());
-    } catch {
-      await this.sendMessage(chatId, '❌ دریافت اطلاعات رادار نهنگ‌ها با خطا مواجه شد.');
-    }
-  }
-
   private async replyWithStatus(chatId: string) {
     const uptimeMins = Math.floor((Date.now() - this.startedAt) / 60000);
     const activeTracked = this.trackedSignals.filter(s => s.status === 'ACTIVE' || s.status === 'TP1_HIT');
 
     const lines = [
-      '🛡️ <b>وضعیت سیستم اسکنر ۲۴ ساعته</b>',
+      '🛡️ <b>وضعیت سیستم اسکنر سیگنال ۲۴ ساعته</b>',
       '',
-      `• وضعیت موتور: 🟢 <b>آنلاین ۲۴/۷</b> (کارکرد: ${uptimeMins} دقیقه)`,
+      `• وضعیت موتور: 🟢 <b>آنلاین ۲۴/۷ (فقط سیگنال)</b> (کارکرد: ${uptimeMins} دقیقه)`,
       `• ارسال خودکار سیگنال: ${this.settings.autoSignalBroadcast ? '✅ فعال' : '⏸️ متوقف'}`,
       `• رصد تاچ TP/SL: ${this.settings.autoOutcomeUpdates ? '✅ فعال' : '⏸️ متوقف'}`,
-      `• رادار نهنگ‌ها: ${this.settings.autoWhaleBroadcast ? '✅ فعال' : '⏸️ متوقف'}`,
       `• حداقل ضریب انطباق: <b>${this.settings.minConfluence}%</b>`,
       `• جفت‌ارزها: <code>${escapeHtml(this.settings.scanPairs.join(', '))}</code>`,
       `• سیگنال‌های باز در حال رصد: <b>${activeTracked.length}</b>`,
@@ -578,7 +595,7 @@ class Telegram247Service {
       lines.push('<b>سیگنال‌های فعال فعلی:</b>');
       activeTracked.forEach(t => {
         lines.push(
-          `• <b>${escapeHtml(t.symbol)}</b> (${t.direction}) | ورود: <code>$${formatSymbolPrice(t.symbol, t.entryPrice)}</code> | وضعیت: ${t.tp1Hit ? 'TP1 تاچ ✅ (ریسک‌فری)' : 'در جریان'}`
+          `• <b>${escapeHtml(t.symbol)}</b> (${t.direction}) | ورود: <code>${formatSymbolDisplayPrice(t.symbol, t.entryPrice)}</code> | وضعیت: ${t.tp1Hit ? 'TP1 تاچ ✅ (ریسک‌فری)' : 'در جریان'}`
         );
       });
     }
@@ -591,7 +608,9 @@ class Telegram247Service {
     const isSell = signal.type === 'STRONG_SELL' || signal.type === 'SELL';
 
     if (!isBuy && !isSell) {
-      const priceText = livePrice ? `$${formatSymbolPrice(signal.pair, livePrice)}` : `$${formatSymbolPrice(signal.pair, signal.entryPrice)}`;
+      const priceText = livePrice
+        ? formatSymbolDisplayPrice(signal.pair, livePrice)
+        : formatSymbolDisplayPrice(signal.pair, signal.entryPrice);
       return [
         `⏸️ <b>وضعیت اسنایپر ${escapeHtml(signal.pair)} (${escapeHtml(signal.timeframe.toUpperCase())})</b>`,
         '',
@@ -620,10 +639,10 @@ class Telegram247Service {
       `${headerEmoji} <b>${escapeHtml(sym)} — ${escapeHtml(dirLabel)}</b>`,
       `${isManualQuery ? '🔎 گزارش لحظه‌ای درخواستی' : '⚡ سیگنال اسنایپر ۲۴ ساعته تاییدشده'} | تایم‌فریم <code>${escapeHtml(signal.timeframe.toUpperCase())}</code>`,
       '',
-      `🎯 <b>نقطه ورود:</b> <code>$${formatSymbolPrice(sym, signal.entryPrice)}</code>`,
-      `🛑 <b>حد ضرر (SL):</b> <code>$${formatSymbolPrice(sym, signal.stopLoss)}</code>`,
-      `💰 <b>تارگت ۱ (TP1):</b> <code>$${formatSymbolPrice(sym, signal.tp1)}</code>`,
-      `🏆 <b>تارگت ۲ (TP2):</b> <code>$${formatSymbolPrice(sym, signal.tp2)}</code>`,
+      `🎯 <b>نقطه ورود:</b> <code>${formatSymbolDisplayPrice(sym, signal.entryPrice)}</code>`,
+      `🛑 <b>حد ضرر (SL):</b> <code>${formatSymbolDisplayPrice(sym, signal.stopLoss)}</code>`,
+      `💰 <b>تارگت ۱ (TP1):</b> <code>${formatSymbolDisplayPrice(sym, signal.tp1)}</code>`,
+      `🏆 <b>تارگت ۲ (TP2):</b> <code>${formatSymbolDisplayPrice(sym, signal.tp2)}</code>`,
       '',
       `📊 <b>انطباق:</b> <b>${signal.confluenceScore}%</b> (${passedCount}/${signal.confluenceFactors.length} فاکتور) | <b>R:R 1:${signal.riskRewardRatio}</b>`,
       `🧭 <b>روند تایم‌بالاتر:</b> 5M: <code>${escapeHtml(signal.multiTimeframeStatus.tf5m)}</code> | 15M: <code>${escapeHtml(signal.multiTimeframeStatus.tf15m)}</code> (${mtfBadge})`,
@@ -780,8 +799,8 @@ class Telegram247Service {
         const msg = [
           `🏆 <b>تارگت نهایی (TP2) تاچ شد — ${escapeHtml(sym)}</b>`,
           '',
-          `• جهت: <b>${item.direction}</b> | ورود: <code>$${formatSymbolPrice(sym, item.entryPrice)}</code>`,
-          `• قیمت فعلی: <code>$${formatSymbolPrice(sym, livePrice)}</code> (TP2: <code>$${formatSymbolPrice(sym, item.tp2)}</code>)`,
+          `• جهت: <b>${item.direction}</b> | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
+          `• قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, livePrice)}</code> (TP2: <code>${formatSymbolDisplayPrice(sym, item.tp2)}</code>)`,
           `• مدت معامله: ${elapsedFa} | وضعیت: <b>بسته با سود کامل ✅</b>`,
         ].join('\n');
         const delivered = await this.broadcastHtml(msg);
@@ -802,8 +821,8 @@ class Telegram247Service {
         const msg = [
           `🎯 <b>تارگت اول (TP1) تاچ شد — ${escapeHtml(sym)}</b>`,
           '',
-          `• جهت: <b>${item.direction}</b> | ورود: <code>$${formatSymbolPrice(sym, item.entryPrice)}</code>`,
-          `• قیمت فعلی: <code>$${formatSymbolPrice(sym, livePrice)}</code>`,
+          `• جهت: <b>${item.direction}</b> | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
+          `• قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, livePrice)}</code>`,
           '🛡️ <b>پیشنهاد اسنایپر:</b> بخشی از سود را ذخیره کنید و استاپ‌لاس را روی نقطه ورود (ریسک‌فری) قرار دهید.',
         ].join('\n');
         const delivered = await this.broadcastHtml(msg);
@@ -835,7 +854,7 @@ class Telegram247Service {
         item.status = 'SL_HIT';
         const msg = [
           `🛑 <b>حد ضرر (SL) فعال شد — ${escapeHtml(sym)}</b>`,
-          `• جهت: ${item.direction} | ورود: <code>$${formatSymbolPrice(sym, item.entryPrice)}</code> | خروج: <code>$${formatSymbolPrice(sym, livePrice)}</code>`,
+          `• جهت: ${item.direction} | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code> | خروج: <code>${formatSymbolDisplayPrice(sym, livePrice)}</code>`,
           `• مدت: ${elapsedFa}`,
         ].join('\n');
         const delivered = await this.broadcastHtml(msg);
@@ -851,50 +870,8 @@ class Telegram247Service {
   }
 
   private async scanAndBroadcastWhales(): Promise<void> {
-    if (!this.deps || !this.settings.autoWhaleBroadcast) return;
-    const token = this.getBotToken();
-    const targets = this.getActiveTargets();
-    if (!token || targets.length === 0) return;
-
-    try {
-      const whales = await this.deps.getWhales();
-      const now = Date.now();
-      const freshLargeWhales = whales.filter(
-        w =>
-          !this.sentWhaleIds.has(w.id) &&
-          now - w.timestamp < 2 * 60 * 1000 &&
-          (w.amountUsd >= 2500000 || (w.walletLabelFa && w.walletLabelFa.includes('ترامپ')))
-      );
-
-      for (const w of freshLargeWhales.slice(0, 2)) {
-        this.sentWhaleIds.add(w.id);
-        if (this.sentWhaleIds.size > 200) {
-          const first = this.sentWhaleIds.values().next().value;
-          if (first) this.sentWhaleIds.delete(first);
-        }
-
-        const sideFa = w.side === 'BUY' ? '🟢 خرید سنگین (BUY)' : '🔴 فروش سنگین (SELL)';
-        const msg = [
-          `🐋 <b>رادار فوری نهنگ‌ها — ${escapeHtml(w.symbol)}</b>`,
-          '',
-          `• اقدام: <b>${sideFa}</b>`,
-          `• حجم معامله: <b>$${Math.round(w.amountUsd).toLocaleString('en-US')} USD</b> @ <code>$${formatSymbolPrice(w.symbol, w.price)}</code>`,
-          `• بازیگر / ولت: <b>${escapeHtml(w.whaleEntity)}</b>${w.walletLabelFa ? ` (${escapeHtml(w.walletLabelFa)})` : ''}`,
-          `• تاثیر: <i>${escapeHtml(w.impactFa)}</i>`,
-        ].join('\n');
-
-        const delivered = await this.broadcastHtml(msg);
-        this.pushLog({
-          kind: 'WHALE',
-          symbol: w.symbol,
-          summaryFa: `هشدار نهنگ $${Math.round(w.amountUsd).toLocaleString('en-US')} روی ${w.symbol}`,
-          deliveredCount: delivered,
-          status: delivered > 0 ? 'SENT' : 'SKIPPED',
-        });
-      }
-    } catch {
-      // Ignore transient whale scan failures
-    }
+    // Whale radar disabled in Telegram bot — signals only
+    return;
   }
 
   public async broadcastManualSignal(input: {
@@ -1028,7 +1005,22 @@ class Telegram247Service {
       };
     }
 
-    let entryPrice = symbol === 'XAUUSD' ? 4152.0 : symbol === 'BTCUSDT' ? 84025.0 : 1.1242;
+    const defaultFallbacks: Record<string, number> = {
+      XAUUSD: 3624.08,
+      EURUSD: 1.08846,
+      GBPUSD: 1.30412,
+      USDJPY: 160.058,
+      AUDUSD: 0.66280,
+      USDCAD: 1.42755,
+      USDCHF: 0.84792,
+      EURJPY: 173.760,
+      BTCUSDT: 58930.0,
+      ETHUSDT: 1654.2,
+      SOLUSDT: 71.78,
+      BNBUSDT: 552.7,
+      XRPUSDT: 0.94,
+    };
+    let entryPrice = defaultFallbacks[symbol] ?? 1.1242;
     if (this.deps) {
       try {
         const prices = await this.deps.getLivePriceMap();
@@ -1042,10 +1034,18 @@ class Telegram247Service {
 
     const riskStep = symbol === 'XAUUSD'
       ? 2.2
-      : (symbol === 'EURUSD' || symbol === 'GBPUSD')
-        ? 0.0012
-        : Number((entryPrice * 0.0025).toFixed(4));
-    const decimals = (symbol === 'EURUSD' || symbol === 'GBPUSD') ? 5 : entryPrice < 5 ? 4 : 2;
+      : FOREX_3_DECIMALS.has(symbol)
+        ? 0.18
+        : FOREX_5_DECIMALS.has(symbol)
+          ? 0.0012
+          : Number((entryPrice * 0.0025).toFixed(4));
+    const decimals = FOREX_3_DECIMALS.has(symbol)
+      ? 3
+      : FOREX_5_DECIMALS.has(symbol)
+        ? 5
+        : entryPrice < 5
+          ? 4
+          : 2;
     const roundP = (v: number) => Number(v.toFixed(decimals));
 
     const isBuy = side === 'BUY';
@@ -1058,10 +1058,10 @@ class Telegram247Service {
       `✅ ارتباط با ربات <b>@${escapeHtml(this.botUsername || 'Signalcrmfox_bot')}</b> با موفقیت تایید شد!`,
       '',
       `${isBuy ? '🟢' : '🔴'} <b>جهت تست:</b> ${isBuy ? 'STRONG BUY (تست خرید)' : 'STRONG SELL (تست فروش)'}`,
-      `🎯 <b>قیمت زنده آزمایشی:</b> <code>$${formatSymbolPrice(symbol, entryPrice)}</code>`,
-      `🛑 <b>حد ضرر نمونه (SL):</b> <code>$${formatSymbolPrice(symbol, stopLoss)}</code>`,
-      `💰 <b>تارگت ۱ نمونه (TP1):</b> <code>$${formatSymbolPrice(symbol, tp1)}</code>`,
-      `🏆 <b>تارگت ۲ نمونه (TP2):</b> <code>$${formatSymbolPrice(symbol, tp2)}</code>`,
+      `🎯 <b>قیمت زنده آزمایشی:</b> <code>${formatSymbolDisplayPrice(symbol, entryPrice)}</code>`,
+      `🛑 <b>حد ضرر نمونه (SL):</b> <code>${formatSymbolDisplayPrice(symbol, stopLoss)}</code>`,
+      `💰 <b>تارگت ۱ نمونه (TP1):</b> <code>${formatSymbolDisplayPrice(symbol, tp1)}</code>`,
+      `🏆 <b>تارگت ۲ نمونه (TP2):</b> <code>${formatSymbolDisplayPrice(symbol, tp2)}</code>`,
       '',
       `📡 اسکنر ۲۴ ساعته سرور: <b>ONLINE</b> | مقصدهای فعال: <b>${targets.length}</b>`,
       '<i>⚠️ این پیام صرفاً جهت تست اتصال بات ارسال شده و سیگنال معاملاتی واقعی نیست.</i>',
@@ -1114,9 +1114,7 @@ class Telegram247Service {
     if (typeof patch.autoOutcomeUpdates === 'boolean') {
       this.settings.autoOutcomeUpdates = patch.autoOutcomeUpdates;
     }
-    if (typeof patch.autoWhaleBroadcast === 'boolean') {
-      this.settings.autoWhaleBroadcast = patch.autoWhaleBroadcast;
-    }
+    this.settings.autoWhaleBroadcast = false;
     if (typeof patch.minConfluence === 'number' && Number.isFinite(patch.minConfluence)) {
       this.settings.minConfluence = Math.min(95, Math.max(65, Math.round(patch.minConfluence)));
     }

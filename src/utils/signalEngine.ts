@@ -1,9 +1,19 @@
 import { Candle, ScalpSignal, SignalType, RiskManagementSettings, MarketNewsItem, Timeframe } from '../types';
 import { computeAllIndicators, calculateADX, calculateChoppiness, aggregateCandles, calculateEMA } from './indicators';
 
-function getPairPrecision(pair: string, price: number): number {
-  if (pair === 'EURUSD' || pair === 'GBPUSD') return 5;
-  if (price < 5) return 4;
+export const FOREX_5_DECIMALS = new Set(['EURUSD', 'GBPUSD', 'AUDUSD', 'USDCAD', 'USDCHF']);
+export const FOREX_3_DECIMALS = new Set(['USDJPY', 'EURJPY']);
+
+export function isForexSymbol(pair: string): boolean {
+  const sym = pair.toUpperCase();
+  return FOREX_5_DECIMALS.has(sym) || FOREX_3_DECIMALS.has(sym);
+}
+
+export function getPairPrecision(pair: string, price: number = 0): number {
+  const sym = pair.toUpperCase();
+  if (FOREX_3_DECIMALS.has(sym)) return 3;
+  if (FOREX_5_DECIMALS.has(sym)) return 5;
+  if (price > 0 && price < 5) return 4;
   return 2;
 }
 
