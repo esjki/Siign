@@ -133,7 +133,6 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
   const [balanceInput, setBalanceInput] = useState<string>('1000');
   const [leverageInput, setLeverageInput] = useState<string>('500');
   const [scanningWallets, setScanningWallets] = useState(false);
-  const [scanningWallets, setScanningWallets] = useState(false);
 
   useEffect(() => {
     if (status?.settings.accountBalance !== undefined) {
@@ -203,19 +202,6 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
     }
     const next = exists ? current.filter(s => s !== sym) : [...current, sym];
     updateSettings({ scanPairs: next });
-  };
-
-  const handleRefreshWalletClusters = async () => {
-    if (scanningWallets) return;
-    setScanningWallets(true);
-    try {
-      await fetch('/api/telegram/wallet-clusters?force=1');
-      await fetchStatus();
-    } catch {
-      // ignore transient error
-    } finally {
-      setScanningWallets(false);
-    }
   };
 
   const handleRefreshWalletClusters = async () => {
@@ -942,62 +928,6 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
                       <span className="text-cyan-300">{sig.confluenceScore}%</span>
                       <span className="text-[10px] font-sans text-emerald-400">
                         {sig.tp1Hit ? 'TP1 تاچ ✅' : 'فعال ⏳'}
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Real Live Hyperliquid Smart-Wallet Clusters Preview */}
-          <div className="bg-[#141b27] border border-[#222f42] p-3.5 flex flex-col gap-2">
-            <div className="flex items-center justify-between">
-              <span className="font-bold text-white flex items-center gap-1.5">
-                <Users className="w-4 h-4 text-sky-400" />
-                <span>اجماع لحظه‌ای کیف پول‌های واقعی برتر ({status?.walletClusters?.scannedWalletsCount ?? 0} والت)</span>
-              </span>
-              <button
-                type="button"
-                onClick={handleRefreshWalletClusters}
-                disabled={scanningWallets}
-                className="text-[10px] text-sky-300 hover:underline font-mono flex items-center gap-1 cursor-pointer"
-              >
-                <RefreshCw className={`w-3 h-3 ${scanningWallets ? 'animate-spin' : ''}`} />
-                <span>بروزرسانی</span>
-              </button>
-            </div>
-
-            {!status?.walletClusters || status.walletClusters.clusters.length === 0 ? (
-              <div className="p-3 text-center text-[11px] text-[#94a3b8] bg-[#0e141f] border border-[#1e2a3b]">
-                در حال اسکن کیف پول‌های سودده آنچین Hyperliquid... (روی «بروزرسانی» کلیک کنید)
-              </div>
-            ) : (
-              <div className="space-y-1.5 max-h-40 overflow-y-auto">
-                {status.walletClusters.clusters.slice(0, 6).map(c => (
-                  <div
-                    key={c.symbol}
-                    className={`bg-[#0e141f] border p-2 flex items-center justify-between text-[11px] font-mono gap-2 flex-wrap ${
-                      c.qualified ? 'border-emerald-500/50' : 'border-[#1e2a3b] opacity-75'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className={`px-1.5 py-0.5 text-[9px] font-bold ${
-                        c.dominantSide === 'LONG' ? 'bg-emerald-950 text-emerald-300' : 'bg-rose-950 text-rose-300'
-                      }`}>
-                        {c.dominantSide}
-                      </span>
-                      <strong className="text-white">{c.symbol}</strong>
-                      <span className="text-[#94a3b8]">
-                        {c.longWalletCount} خرید / {c.shortWalletCount} فروش
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-cyan-300">
-                        ${(c.dominantTotalUsd / 1_000_000).toFixed(2)}M ({c.dominancePct}%)
-                      </span>
-                      <span className={`text-[10px] font-sans font-bold ${c.qualified ? 'text-emerald-400' : 'text-amber-300'}`}>
-                        {c.qualified ? `تایید ≥${status.settings.minWalletClusterCount} ✅` : 'زیر حد نصاب'}
                       </span>
                     </div>
                   </div>
