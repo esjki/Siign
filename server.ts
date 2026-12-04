@@ -5015,6 +5015,23 @@ app.post('/api/telegram/broadcast-signal', async (req, res) => {
   }
 });
 
+app.post('/api/telegram/broadcast-all', async (_req, res) => {
+  try {
+    const result = await telegram247Service.broadcastAllSignalsAndWallets();
+    return res.status(result.ok ? 200 : 400).json(result);
+  } catch {
+    return res.status(500).json({
+      ok: false,
+      deliveredCount: 0,
+      sentCount: 0,
+      activeResent: 0,
+      freshSignalsSent: 0,
+      walletSignalsSent: 0,
+      messageFa: 'خطا در ارسال مجدد همه سیگنال‌ها و کیف پول‌ها به کانال تلگرام.',
+    });
+  }
+});
+
 app.post('/api/telegram/test-signal', async (req, res) => {
   try {
     const body = req.body;

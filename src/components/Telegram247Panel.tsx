@@ -125,6 +125,7 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [sending, setSending] = useState(false);
+  const [broadcastingAll, setBroadcastingAll] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testSymbol, setTestSymbol] = useState<string>(currentPair.symbol || 'XAUUSD');
   const [testSide, setTestSide] = useState<'BUY' | 'SELL'>('BUY');
@@ -240,6 +241,28 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
       setFeedback({ ok: false, text: 'خطا در برقراری ارتباط با سرور تلگرام.' });
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleBroadcastAllSignals = async () => {
+    if (broadcastingAll) return;
+    setBroadcastingAll(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/telegram/broadcast-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const data = await res.json();
+      setFeedback({
+        ok: Boolean(data.ok),
+        text: data.messageFa || (data.ok ? 'همه سیگنال‌ها و کیف پول‌ها به کانال ارسال شدند.' : 'ارسال انجام نشد.'),
+      });
+      await fetchStatus();
+    } catch {
+      setFeedback({ ok: false, text: 'خطا در برقراری ارتباط با سرور برای ارسال مجدد.' });
+    } finally {
+      setBroadcastingAll(false);
     }
   };
 
@@ -613,21 +636,32 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
               <code className="font-mono text-sky-300">/signal {currentPair.symbol}</code> بزنید.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                onClick={handleBroadcastNow}
+                disabled={sending || broadcastingAll}
+                className="flex-1 py-2 px-3 bg-[#1e293b] hover:bg-[#0284c7] disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 border border-sky-500/40 transition-all cursor-pointer"
+              >
+                {sending ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                <span>ارسال سیگنال واقعی {currentPair.symbol} ✈️</span>
+              </button>
+              <button
+                onClick={fetchStatus}
+                className="p-2 bg-[#0e141f] hover:bg-[#1a2538] border border-[#222f42] text-[#94a3b8] hover:text-white cursor-pointer"
+                title="بروزرسانی وضعیت"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+              </button>
+            </div>
             <button
-              onClick={handleBroadcastNow}
-              disabled={sending}
-              className="flex-1 py-2 px-3 bg-[#1e293b] hover:bg-[#0284c7] disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 border border-sky-500/40 transition-all cursor-pointer"
+              id="telegram-broadcast-all-btn"
+              onClick={handleBroadcastAllSignals}
+              disabled={broadcastingAll || sending}
+              className="w-full py-2 px-3 bg-gradient-to-r from-emerald-700 to-teal-700 hover:from-emerald-600 hover:to-teal-600 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-1.5 border border-emerald-400/50 transition-all cursor-pointer"
             >
-              {sending ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-              <span>ارسال سیگنال واقعی {currentPair.symbol} ✈️</span>
-            </button>
-            <button
-              onClick={fetchStatus}
-              className="p-2 bg-[#0e141f] hover:bg-[#1a2538] border border-[#222f42] text-[#94a3b8] hover:text-white cursor-pointer"
-              title="بروزرسانی وضعیت"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
+              {broadcastingAll ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Radio className="w-3.5 h-3.5" />}
+              <span>ارسال مجدد همه سیگنال‌ها + کیف پول‌ها به کانال 📢</span>
             </button>
           </div>
         </div>

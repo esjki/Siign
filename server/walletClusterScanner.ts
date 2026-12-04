@@ -1,3 +1,5 @@
+import { Candle } from '../src/types';
+
 export interface SmartWalletVote {
   address: string;
   shortAddress: string;
@@ -208,6 +210,63 @@ class RealWalletClusterScanner {
       return out;
     } catch {
       return {};
+    }
+  }
+
+  public async fetchHyperliquidCandles(
+    coinOrSymbol: string,
+    interval: '5m' | '15m',
+    limit = 80
+  ): Promise<Candle[]> {
+    let coin = String(coinOrSymbol || '')
+      .trim()
+      .toUpperCase()
+      .replace(/USDT$/i, '');
+    if (coin === 'XAUUSD') coin = 'PAXG';
+    if (!coin) return [];
+
+    const intervalMs = interval === '5m' ? 5 * 60 * 1000 : 15 * 60 * 1000;
+    const endTime = Date.now();
+    const startTime = endTime - Math.max(limit + 10, 40) * intervalMs;
+
+    try {
+      const res = await fetch('https://api.hyperliquid.xyz/info', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'candleSnapshot',
+          req: { coin, interval, startTime, endTime },
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) return [];
+      const rows = (await res.json()) as any[];
+      if (!Array.isArray(rows) || rows.length === 0) return [];
+
+      const candles: Candle[] = rows
+        .map(r => ({
+          time: Number(r.t),
+          open: Number(r.o),
+          high: Number(r.h),
+          low: Number(r.l),
+          close: Number(r.c),
+          volume: Number(r.v ?? 0),
+        }))
+        .filter(
+          c =>
+            Number.isFinite(c.time) &&
+            Number.isFinite(c.open) &&
+            c.open > 0 &&
+            Number.isFinite(c.high) &&
+            Number.isFinite(c.low) &&
+            Number.isFinite(c.close) &&
+            c.close > 0
+        )
+        .sort((a, b) => a.time - b.time);
+
+      return candles.slice(-limit);
+    } catch {
+      return [];
     }
   }
 
