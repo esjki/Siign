@@ -106,6 +106,10 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
   initialTab = 'TRADES',
 }) => {
   const [activeTab, setActiveTab] = useState<'TRADES' | 'VOLUME_BREAKDOWN' | 'ANALYSIS' | 'WHALE_RADAR' | 'LEADERBOARD'>(initialTab);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
   const [positions, setPositions] = useState<TraderLivePosition[]>([]);
   const [pastTrades, setPastTrades] = useState<TraderPastTrade[]>([]);
   const [volumeBreakdown, setVolumeBreakdown] = useState<MarketVolumeBreakdown | null>(null);
@@ -161,13 +165,48 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
   // ==========================================
   // WHALE RADAR SPECIFIC STATES & FILTERS
   // ==========================================
+  const CORE_WHALE_COINS = useMemo(() => ['XAUUSD', 'BTCUSDT', 'ETHUSDT', 'SOLUSDT'] as const, []);
   const [nowClock, setNowClock] = useState(Date.now());
   const [isWhaleStreamLive, setIsWhaleStreamLive] = useState(true);
-  const [whaleSymbolFilter, setWhaleSymbolFilter] = useState<'ALL' | 'XAUUSD' | 'BTCUSDT' | 'ETHUSDT' | 'SOLUSDT'>('ALL');
+  const [whaleSymbolFilter, setWhaleSymbolFilter] = useState<string>(() =>
+    ['XAUUSD', 'BTCUSDT', 'ETHUSDT', 'SOLUSDT'].includes(currentPair.symbol)
+      ? currentPair.symbol
+      : 'XAUUSD'
+  );
   const [whaleMinAmount, setWhaleMinAmount] = useState<number>(0);
   const [whaleSideFilter, setWhaleSideFilter] = useState<'ALL' | 'BUY' | 'SELL'>('ALL');
   const [whaleSearchText, setWhaleSearchText] = useState<string>('');
   const [whaleAudioAlert, setWhaleAudioAlert] = useState<boolean>(false);
+  const [walletClustersData, setWalletClustersData] = useState<{
+    scannedWalletsCount: number;
+    minWalletClusterCount: number;
+    clusters: Array<{
+      symbol: string;
+      coin: string;
+      dominantSide: 'LONG' | 'SHORT';
+      longWalletCount: number;
+      shortWalletCount: number;
+      longTotalUsd: number;
+      shortTotalUsd: number;
+      dominantCount: number;
+      opposingCount: number;
+      dominantTotalUsd: number;
+      avgEntryPx: number;
+      dominancePct: number;
+      qualified?: boolean;
+      sampleWallets: Array<{
+        address: string;
+        shortAddress: string;
+        explorerUrl: string;
+        side: 'LONG' | 'SHORT';
+        positionValueUsd: number;
+        entryPx: number;
+        leverage: number;
+        weekRoiPct: number;
+        unrealizedPnlUsd: number;
+      }>;
+    }>;
+  } | null>(null);
   const prevWhaleIdRef = useRef<string | null>(null);
 
   // Synchronous 1-second clock counter for exact dynamic countdown/count-up
@@ -201,12 +240,23 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
     }
   }, [whaleAudioAlert]);
 
-  // Fetch live feed from server
+  // Fetch live feed from server (always fetch ALL whale prints when on WHALE_RADAR so every coin stays updated)
   const fetchTopTradersData = useCallback(async () => {
     try {
-      const res = await fetch(`/api/top-traders/feed?symbol=${filterMode === 'CURRENT_PAIR' ? currentPair.symbol : 'ALL'}`);
-      if (res.ok) {
-        const data = await res.json();
+      const feedSym = activeTab === 'WHALE_RADAR'
+        ? 'ALL'
+        : filterMode === 'CURRENT_PAIR'
+          ? currentPair.symbol
+          : 'ALL';
+      const [feedRes, wcRes] = await Promise.all([
+        fetch(`/api/top-traders/feed?symbol=${feedSym}`),
+        activeTab === 'WHALE_RADAR'
+          ? fetch('/api/telegram/wallet-clusters').catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      if (feedRes.ok) {
+        const data = await feedRes.json();
         if (data.success) {
           setPositions(data.positions || []);
           if (Array.isArray(data.pastTrades)) {
@@ -219,7 +269,7 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
           if (Array.isArray(data.profiles) || Array.isArray(data.traders)) {
             setTraders(data.profiles || data.traders || []);
           }
-          
+
           if (Array.isArray(data.whalePrints) && data.whalePrints.length > 0) {
             const newestId = data.whalePrints[0]?.id;
             if (prevWhaleIdRef.current && newestId && newestId !== prevWhaleIdRef.current) {
@@ -231,10 +281,21 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
           if (data.sentimentStats) setSentimentStats(data.sentimentStats);
         }
       }
+
+      if (wcRes && wcRes.ok) {
+        const wcJson = await wcRes.json();
+        if (wcJson?.ok && Array.isArray(wcJson.clusters)) {
+          setWalletClustersData({
+            scannedWalletsCount: wcJson.scannedWalletsCount || 0,
+            minWalletClusterCount: wcJson.minWalletClusterCount || 3,
+            clusters: wcJson.clusters,
+          });
+        }
+      }
     } catch (err) {
       console.warn('Failed to fetch top traders feed:', err);
     }
-  }, [filterMode, currentPair.symbol, playWhalePing]);
+  }, [activeTab, filterMode, currentPair.symbol, playWhalePing]);
 
   // Dedicated Whale Stream poll (Faster 5-second interval when whale radar is visible)
   useEffect(() => {
@@ -396,10 +457,64 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
     });
   }, [traders, activePositionTraders, positions, leaderboardBadge, leaderboardSearch, leaderboardSort]);
 
-  // Filtered Whale Prints (Whale Radar)
+  // Separate per-coin summary list for Whale Radar tabs (Core coins + any live Hyperliquid smart-wallet coins)
+  const whaleCoinCards = useMemo(() => {
+    const labelMap: Record<string, string> = {
+      XAUUSD: 'انس طلا (XAUUSD)',
+      BTCUSDT: 'بیت‌کوین (BTCUSDT)',
+      ETHUSDT: 'اتریوم (ETHUSDT)',
+      SOLUSDT: 'سولانا (SOLUSDT)',
+      ZECUSDT: 'زی‌کش (ZECUSDT)',
+      HYPEUSDT: 'هایپ (HYPEUSDT)',
+      XRPUSDT: 'ریپل (XRPUSDT)',
+      BNBUSDT: 'بایننس کوین (BNBUSDT)',
+    };
+
+    const symbolSet = new Set<string>([...CORE_WHALE_COINS]);
+    whalePrints.forEach(p => {
+      if (p.symbol) symbolSet.add(p.symbol);
+    });
+    if (walletClustersData?.clusters) {
+      walletClustersData.clusters
+        .filter(c => c.qualified || c.dominantCount >= 2)
+        .slice(0, 6)
+        .forEach(c => symbolSet.add(c.symbol));
+    }
+
+    return Array.from(symbolSet).map(sym => {
+      const coinPrints = whalePrints.filter(p => p.symbol === sym);
+      const buyUsd = coinPrints.filter(p => p.side === 'BUY').reduce((acc, p) => acc + p.amountUsd, 0);
+      const sellUsd = coinPrints.filter(p => p.side === 'SELL').reduce((acc, p) => acc + p.amountUsd, 0);
+      const totalUsd = buyUsd + sellUsd;
+      const buyPct = totalUsd > 0 ? Math.round((buyUsd / totalUsd) * 100) : 50;
+      const cluster = walletClustersData?.clusters.find(c => c.symbol === sym) || null;
+      return {
+        symbol: sym,
+        labelFa: coinPrints[0]?.assetNameFa || labelMap[sym] || sym,
+        count: coinPrints.length,
+        buyUsd,
+        sellUsd,
+        netUsd: buyUsd - sellUsd,
+        buyPct,
+        newestTimestamp: coinPrints[0]?.timestamp || null,
+        cluster,
+      };
+    });
+  }, [CORE_WHALE_COINS, whalePrints, walletClustersData]);
+
+  // All whale prints strictly for the selected single coin
+  const selectedCoinWhalePrints = useMemo(() => {
+    return whalePrints.filter(print => print.symbol === whaleSymbolFilter);
+  }, [whalePrints, whaleSymbolFilter]);
+
+  // Selected coin's live Hyperliquid smart-wallet cluster (if available)
+  const selectedCoinWalletCluster = useMemo(() => {
+    return walletClustersData?.clusters.find(c => c.symbol === whaleSymbolFilter) || null;
+  }, [walletClustersData, whaleSymbolFilter]);
+
+  // Filtered Whale Prints (Whale Radar) — strictly ONLY the selected coin
   const displayedWhalePrints = useMemo(() => {
-    return whalePrints.filter(print => {
-      if (whaleSymbolFilter !== 'ALL' && print.symbol !== whaleSymbolFilter) return false;
+    return selectedCoinWhalePrints.filter(print => {
       if (whaleSideFilter !== 'ALL' && print.side !== whaleSideFilter) return false;
       if (whaleMinAmount > 0 && print.amountUsd < whaleMinAmount) return false;
       if (whaleSearchText.trim() !== '') {
@@ -412,15 +527,16 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
       }
       return true;
     });
-  }, [whalePrints, whaleSymbolFilter, whaleSideFilter, whaleMinAmount, whaleSearchText]);
+  }, [selectedCoinWhalePrints, whaleSideFilter, whaleMinAmount, whaleSearchText]);
 
-  // Aggregate stats for Whale Radar
+  // Aggregate stats for Whale Radar — strictly computed for the selected coin only!
   const whaleStats = useMemo(() => {
-    const totalBuy = whalePrints.filter(p => p.side === 'BUY').reduce((acc, p) => acc + p.amountUsd, 0);
-    const totalSell = whalePrints.filter(p => p.side === 'SELL').reduce((acc, p) => acc + p.amountUsd, 0);
+    const totalBuy = selectedCoinWhalePrints.filter(p => p.side === 'BUY').reduce((acc, p) => acc + p.amountUsd, 0);
+    const totalSell = selectedCoinWhalePrints.filter(p => p.side === 'SELL').reduce((acc, p) => acc + p.amountUsd, 0);
     const totalVol = Math.max(1, totalBuy + totalSell);
-    const longPercent = Math.round((totalBuy / totalVol) * 100);
-    const newestTrade = whalePrints[0];
+    const longPercent = totalBuy + totalSell > 0 ? Math.round((totalBuy / totalVol) * 100) : 0;
+    const shortPercent = totalBuy + totalSell > 0 ? 100 - longPercent : 0;
+    const newestTrade = displayedWhalePrints[0] || selectedCoinWhalePrints[0] || null;
     const newestElapsed = newestTrade ? formatDetailedElapsed(newestTrade.timestamp, nowClock) : null;
 
     return {
@@ -428,11 +544,11 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
       totalSell,
       netUsd: totalBuy - totalSell,
       longPercent,
-      shortPercent: 100 - longPercent,
+      shortPercent,
       newestElapsed,
       count: displayedWhalePrints.length,
     };
-  }, [whalePrints, displayedWhalePrints.length, nowClock]);
+  }, [selectedCoinWhalePrints, displayedWhalePrints, nowClock]);
 
   const getBadgeColor = (badge: string) => {
     switch (badge) {
@@ -744,38 +860,116 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
       {/* ======================================================== */}
       {activeTab === 'WHALE_RADAR' && (
         <div className="p-3 sm:p-4 flex flex-col gap-4">
+
+          {/* 0. Separate Per-Asset Selector Cards (Select one coin -> shows ONLY that coin) */}
+          <div className="bg-[#0c121d] border border-purple-500/35 p-3 flex flex-col gap-2.5">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <div className="flex items-center gap-2">
+                <Coins className="w-4 h-4 text-purple-400" />
+                <span className="text-xs font-black text-white">
+                  انتخاب اختصاصی ارز در رادار نهنگ‌ها (هر ارز کاملاً مجزا):
+                </span>
+              </div>
+              <span className="text-[11px] font-mono px-2.5 py-0.5 bg-purple-950/80 text-purple-200 border border-purple-500/40 font-bold">
+                نمایش فعلی: فقط {whaleSymbolFilter}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+              {whaleCoinCards.map((coinCard) => {
+                const isActive = whaleSymbolFilter === coinCard.symbol;
+                const netPos = coinCard.netUsd >= 0;
+                const clusterDir = coinCard.cluster?.dominantSide;
+                return (
+                  <button
+                    key={coinCard.symbol}
+                    type="button"
+                    onClick={() => setWhaleSymbolFilter(coinCard.symbol)}
+                    className={`p-2.5 border text-right transition-all cursor-pointer flex flex-col justify-between gap-1.5 ${
+                      isActive
+                        ? 'bg-gradient-to-br from-[#2a1746] via-[#1c1530] to-[#121926] border-purple-400 ring-1 ring-purple-400/70 shadow-lg'
+                        : 'bg-[#121926] border-[#222f42] hover:border-purple-500/50 hover:bg-[#172030]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <strong className={`font-mono text-xs font-black ${isActive ? 'text-white' : 'text-slate-200'}`}>
+                        {coinCard.symbol}
+                      </strong>
+                      {coinCard.count > 0 ? (
+                        <span className={`px-1.5 py-0.5 text-[9px] font-mono font-bold border ${
+                          isActive
+                            ? 'bg-purple-600 text-white border-purple-300'
+                            : 'bg-[#0b111b] text-purple-300 border-[#2b3a4f]'
+                        }`}>
+                          {coinCard.count} معامله
+                        </span>
+                      ) : coinCard.cluster ? (
+                        <span className="px-1.5 py-0.5 text-[9px] font-mono font-bold bg-sky-950 text-sky-300 border border-sky-500/40">
+                          {coinCard.cluster.dominantCount} والت
+                        </span>
+                      ) : null}
+                    </div>
+
+                    <div className="text-[10px] text-[#94a3b8] truncate">
+                      {coinCard.labelFa}
+                    </div>
+
+                    {coinCard.count > 0 ? (
+                      <div className="flex items-center justify-between text-[10px] font-mono pt-1 border-t border-white/10" dir="ltr">
+                        <span className={netPos ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                          {netPos ? '+' : ''}${(coinCard.netUsd / 1000000).toFixed(1)}M
+                        </span>
+                        <span className="text-[#94a3b8]">{coinCard.buyPct}% خرید</span>
+                      </div>
+                    ) : coinCard.cluster ? (
+                      <div className="flex items-center justify-between text-[10px] font-mono pt-1 border-t border-white/10" dir="ltr">
+                        <span className={clusterDir === 'LONG' ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                          {clusterDir} {coinCard.cluster.dominancePct}%
+                        </span>
+                        <span className="text-sky-300">
+                          ${(coinCard.cluster.dominantTotalUsd / 1000000).toFixed(2)}M
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="text-[10px] text-[#64748b] pt-1 border-t border-white/10">بدون ترید اخیر</div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
           
-          {/* A. Whale Live Metrics & Flow Status Bar */}
+          {/* A. Whale Live Metrics & Flow Status Bar (Strictly for Selected Coin) */}
           <div className="bg-[#0c121d] border border-[#222f42] p-3 sm:p-4 grid grid-cols-2 md:grid-cols-5 gap-3 text-xs font-mono">
             
             {/* Total Buy Inflow */}
             <div className="bg-[#121926] p-2.5 border border-[#1e2a3b] flex flex-col justify-between">
               <div className="flex items-center justify-between text-[#94a3b8] text-[10px]">
-                <span>ورودی خرید نهنگ‌ها (۲۴h)</span>
+                <span>ورودی خرید نهنگ‌های {whaleSymbolFilter}</span>
                 <ArrowUpRight className="w-3.5 h-3.5 text-[#4ade80]" />
               </div>
               <div className="text-base sm:text-lg font-black text-[#4ade80] mt-1" dir="ltr">
                 +${(whaleStats.totalBuy / 1000000).toFixed(1)}M USD
               </div>
-              <span className="text-[10px] text-[#64748b]">{whaleStats.longPercent}٪ از کل جریان بلوکی</span>
+              <span className="text-[10px] text-[#64748b]">{whaleStats.longPercent}٪ از جریان {whaleSymbolFilter}</span>
             </div>
 
             {/* Total Sell Outflow */}
             <div className="bg-[#121926] p-2.5 border border-[#1e2a3b] flex flex-col justify-between">
               <div className="flex items-center justify-between text-[#94a3b8] text-[10px]">
-                <span>خروجی فروش نهنگ‌ها (۲۴h)</span>
+                <span>خروجی فروش نهنگ‌های {whaleSymbolFilter}</span>
                 <ArrowDownRight className="w-3.5 h-3.5 text-[#f87171]" />
               </div>
               <div className="text-base sm:text-lg font-black text-[#f87171] mt-1" dir="ltr">
                 -${(whaleStats.totalSell / 1000000).toFixed(1)}M USD
               </div>
-              <span className="text-[10px] text-[#64748b]">{whaleStats.shortPercent}٪ از کل جریان بلوکی</span>
+              <span className="text-[10px] text-[#64748b]">{whaleStats.shortPercent}٪ از جریان {whaleSymbolFilter}</span>
             </div>
 
             {/* Net Volume Balance */}
             <div className="bg-[#121926] p-2.5 border border-[#1e2a3b] flex flex-col justify-between">
               <div className="flex items-center justify-between text-[#94a3b8] text-[10px]">
-                <span>خالص جریان نهنگ (Net Delta)</span>
+                <span>خالص جریان {whaleSymbolFilter} (Net)</span>
                 <Zap className="w-3.5 h-3.5 text-[#38bdf8]" />
               </div>
               <div className={`text-base sm:text-lg font-black mt-1 ${whaleStats.netUsd >= 0 ? 'text-[#38bdf8]' : 'text-[#f87171]'}`} dir="ltr">
@@ -791,7 +985,7 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
               <div className="flex items-center justify-between text-[#c084fc] text-[10px]">
                 <div className="flex items-center gap-1.5 font-bold">
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
-                  <span>تایمر زنده آخرین تراکنش نهنگ:</span>
+                  <span>تایمر زنده آخرین تراکنش {whaleSymbolFilter}:</span>
                 </div>
                 <Clock className="w-3.5 h-3.5 text-purple-300" />
               </div>
@@ -799,7 +993,7 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
               <div className="flex items-center justify-between gap-2 mt-1">
                 <div>
                   <div className="text-sm sm:text-base font-black text-white font-sans">
-                    {whaleStats.newestElapsed ? whaleStats.newestElapsed.elapsedTextFa : 'در انتظار دریافت...'}
+                    {whaleStats.newestElapsed ? whaleStats.newestElapsed.elapsedTextFa : `در انتظار تراکنش جدید ${whaleSymbolFilter}...`}
                   </div>
                   <div className="text-[10px] text-purple-300 font-mono">
                     ساعت دقیق: {whaleStats.newestElapsed ? whaleStats.newestElapsed.clockTime : '--:--:--'} (زنده و ثانیه‌شمار)
@@ -807,34 +1001,91 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
                 </div>
 
                 <div className="text-left font-mono font-bold bg-[#291b42] px-2.5 py-1 border border-purple-500/50 text-emerald-400 text-xs">
-                  {whaleStats.newestElapsed ? whaleStats.newestElapsed.timerBadge : 'LIVE'}
+                  {whaleStats.newestElapsed ? whaleStats.newestElapsed.timerBadge : whaleSymbolFilter}
                 </div>
               </div>
 
               <div className="text-[10px] text-[#94a3b8] mt-0.5">
-                تعداد کل سفارشات قابل رهگیری در جریان جاری: <strong className="text-white font-bold">{whaleStats.count} معامله</strong>
+                تعداد معاملات نهنگ‌های <strong className="text-purple-300">{whaleSymbolFilter}</strong> در جریان جاری: <strong className="text-white font-bold">{whaleStats.count} معامله</strong>
               </div>
             </div>
 
           </div>
 
-          {/* B. Whale Filters & Controls Toolbar */}
+          {/* A.2 Live Hyperliquid Smart-Wallet Cluster Consensus strictly for Selected Coin */}
+          {selectedCoinWalletCluster && (
+            <div className="bg-[#0d1624] border border-sky-500/40 p-3 flex flex-col gap-2.5 text-xs">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="flex items-center gap-2">
+                  <Wallet className="w-4 h-4 text-sky-400" />
+                  <span className="font-black text-white">
+                    اجماع کیف پول‌های واقعی (Hyperliquid) روی {selectedCoinWalletCluster.symbol}
+                  </span>
+                  <span className={`px-2 py-0.5 text-[10px] font-mono font-bold border ${
+                    selectedCoinWalletCluster.dominantSide === 'LONG'
+                      ? 'bg-emerald-950 text-emerald-300 border-emerald-500/50'
+                      : 'bg-rose-950 text-rose-300 border-rose-500/50'
+                  }`}>
+                    {selectedCoinWalletCluster.dominantSide} | {selectedCoinWalletCluster.dominantCount} کیف پول ({selectedCoinWalletCluster.dominancePct}%)
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 font-mono text-[11px]">
+                  <span className="text-emerald-300">خرید: {selectedCoinWalletCluster.longWalletCount} والت</span>
+                  <span className="text-rose-300">فروش: {selectedCoinWalletCluster.shortWalletCount} والت</span>
+                  <span className="text-cyan-300 font-bold" dir="ltr">
+                    ${(selectedCoinWalletCluster.dominantTotalUsd / 1_000_000).toFixed(2)}M USD
+                  </span>
+                </div>
+              </div>
+
+              {selectedCoinWalletCluster.sampleWallets.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 font-mono text-[11px]">
+                  {selectedCoinWalletCluster.sampleWallets.slice(0, 3).map((w) => (
+                    <a
+                      key={w.address}
+                      href={w.explorerUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="bg-[#121c2d] hover:bg-[#17243a] border border-[#22324a] p-2 flex items-center justify-between gap-2 transition-all"
+                    >
+                      <div className="flex flex-col">
+                        <span className="text-sky-300 font-bold flex items-center gap-1">
+                          <span>{w.shortAddress}</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </span>
+                        <span className="text-[10px] text-[#94a3b8]">
+                          ورود: ${w.entryPx.toLocaleString()} | {w.leverage}x
+                        </span>
+                      </div>
+                      <div className="text-left">
+                        <strong className="text-white block">${Math.round(w.positionValueUsd / 1000)}K</strong>
+                        <span className="text-[10px] text-emerald-400">سود هفته: +{w.weekRoiPct}%</span>
+                      </div>
+                    </a>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* B. Whale Filters & Controls Toolbar (Side, Size, Search within Selected Coin) */}
           <div className="bg-[#121926] border border-[#222f42] p-2.5 sm:p-3 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 text-xs">
             
-            {/* Symbol Pills */}
+            {/* Selected Coin Indicator + Quick Coin Switcher */}
             <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="text-[#94a3b8] text-[11px] font-bold">نماد:</span>
-              {(['ALL', 'XAUUSD', 'BTCUSDT', 'ETHUSDT', 'SOLUSDT'] as const).map(sym => (
+              <span className="text-[#94a3b8] text-[11px] font-bold">ارز انتخاب‌شده:</span>
+              {whaleCoinCards.map(c => (
                 <button
-                  key={sym}
-                  onClick={() => setWhaleSymbolFilter(sym)}
+                  key={c.symbol}
+                  type="button"
+                  onClick={() => setWhaleSymbolFilter(c.symbol)}
                   className={`px-2.5 py-1 text-[11px] font-mono font-bold border transition-all cursor-pointer ${
-                    whaleSymbolFilter === sym
+                    whaleSymbolFilter === c.symbol
                       ? 'bg-purple-600 text-white border-purple-400 shadow'
                       : 'bg-[#182232] text-[#94a3b8] border-[#2b3b52] hover:text-white hover:bg-[#1e2a3c]'
                   }`}
                 >
-                  {sym === 'ALL' ? 'همه نمادها' : sym === 'XAUUSD' ? 'انس طلا (XAUUSD)' : sym}
+                  {c.symbol === 'XAUUSD' ? 'طلا (XAUUSD)' : c.symbol}
                 </button>
               ))}
             </div>
@@ -914,13 +1165,17 @@ export const TopTradersLiveFeed: React.FC<TopTradersLiveFeedProps> = ({
 
           </div>
 
-          {/* C. The Complete Whale Trades Feed (هر معامله انجام دادن) */}
+          {/* C. The Complete Whale Trades Feed (Strictly Only Selected Coin) */}
           <div className="space-y-3 max-h-[750px] overflow-y-auto pr-1">
             {displayedWhalePrints.length === 0 ? (
               <div className="p-8 text-center text-[#94a3b8] bg-[#0c121d] border border-[#222f42]">
                 <Radio className="w-8 h-8 text-purple-400 mx-auto mb-2 animate-pulse" />
-                <p className="font-bold text-white text-sm">هیچ معامله‌ای با فیلترهای جاری یافت نشد</p>
-                <p className="text-xs text-[#64748b] mt-1">فیلتر حداقل حجم یا نماد را تغییر دهید تا جریان لحظه‌ای نمایش داده شود.</p>
+                <p className="font-bold text-white text-sm">
+                  {selectedCoinWalletCluster
+                    ? `برای ${whaleSymbolFilter} آمار لحظه‌ای کیف پول‌های Hyperliquid در بالا نمایش داده شده است`
+                    : `هیچ معامله بلوکی با فیلترهای جاری برای ${whaleSymbolFilter} یافت نشد`}
+                </p>
+                <p className="text-xs text-[#64748b] mt-1">می‌توانید فیلتر حداقل حجم/جهت را تغییر دهید یا ارز دیگری را از کارت‌های بالا انتخاب کنید.</p>
               </div>
             ) : (
               displayedWhalePrints.map((print) => {
