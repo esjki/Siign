@@ -474,7 +474,7 @@ class Telegram247Service {
         '🚀 <b>ربات سیگنال اسنایپر ۲۴ ساعته متصل شد!</b>',
         '',
         'از این لحظه حتی زمانی که مرورگر شما بسته باشد، سرور ۲۴ ساعته بازارها را رصد کرده و فقط سیگنال‌های معاملاتی دقیق را برای شما ارسال می‌کند:',
-        '• <b>سیگنال‌های دقیق ۱ دقیقه</b> (طلا، جفت‌ارزهای اصلی فارکس و کریپتو — فیلترشده با سپر ضدضرر و MTF)',
+        '• <b>سیگنال‌های دقیق تایم‌فریم 15M با تایید روند 1H و 5M</b> (طلا، جفت‌ارزهای اصلی فارکس و کریپتو — فیلترشده با سپر ضدضرر و پولبک)',
         '• <b>اعلام لحظه‌ای تاچ شدن TP1 (ریسک‌فری)</b>، TP2 و حد ضرر',
         '',
         `📊 جفت‌ارزهای تحت پایش ۲۴/۷: <code>${escapeHtml(this.settings.scanPairs.join(', '))}</code>`,
@@ -561,8 +561,18 @@ class Telegram247Service {
     }
 
     try {
-      const { candles, latestPrice } = await this.deps.fetchKlines(symbol, '1m', 240);
-      const signal = generate1MinuteSignal(candles, symbol, DEFAULT_RISK_SETTINGS, this.deps.getNews(), '1m');
+      const [{ candles, latestPrice }, klines1h] = await Promise.all([
+        this.deps.fetchKlines(symbol, '15m', 120),
+        this.deps.fetchKlines(symbol, '1h', 100).catch(() => ({ candles: [] as Candle[] })),
+      ]);
+      const signal = generate1MinuteSignal(
+        candles,
+        symbol,
+        DEFAULT_RISK_SETTINGS,
+        this.deps.getNews(),
+        '15m',
+        { candles15m: candles, candles1h: klines1h.candles }
+      );
       const html = this.formatSignalMessage(signal, latestPrice, true);
       await this.sendMessage(chatId, html, this.buildQuickMenuKeyboard());
       this.pushLog({
@@ -702,12 +712,12 @@ class Telegram247Service {
     if (signal.marketRegime === 'RANGING_CHOPPY') return false;
     if (!signal.multiTimeframeStatus.aligned) return false;
     if (signal.multiTimeframeStatus.tf5m !== signal.multiTimeframeStatus.tf15m) return false;
-    if (signal.riskRewardRatio < 1.6) return false;
+    if (signal.riskRewardRatio < 1.15) return false;
     return true;
   }
 
   private hasActiveSignalOnSymbol(symbol: string): TrackedTelegramSignal | undefined {
-    const maxAgeMs = 3 * 60 * 60 * 1000;
+    const maxAgeMs = 6 * 60 * 60 * 1000;
     const now = Date.now();
     return this.trackedSignals.find(
       t =>
@@ -755,52 +765,72 @@ class Telegram247Service {
         if (this.hasActiveSignalOnSymbol(symbol)) continue;
 
         const now = Date.now();
+        const utcHour = new Date(now).getUTCHours();
+
+        // Skip Forex auto-entries during illiquid NY/Tokyo rollover window (22:00-23:59 UTC)
+        if (isForexSymbol(symbol) && (utcHour === 22 || utcHour === 23)) continue;
 
         // 2. Symbol-wide minimum cooldown (20m) across ALL directions to prevent rapid flips
         const lastSym = this.symbolCooldowns.get(symbol);
         if (lastSym && now - lastSym.timestamp < 20 * 60 * 1000) continue;
 
-        // 3. Post-SL Anti-Revenge Lock: after a Stop-Loss, wait 25m before ANY entry on this symbol
+        // 3. Post-SL Anti-Revenge Lock: after a Stop-Loss, wait 45m before ANY entry on this symbol
         const postSl = this.postSlLocks.get(symbol);
-        if (postSl && now - postSl.timestamp < 25 * 60 * 1000) continue;
+        if (postSl && now - postSl.timestamp < 45 * 60 * 1000) continue;
 
-        // Fetch 240 1m candles (4h window) for accurate 5m/15m MTF aggregation
-        const { candles, latestPrice } = await this.deps.fetchKlines(symbol, '1m', 240);
+        // Fetch 15m primary candles + 1h macro structure in parallel
+        const [{ candles, latestPrice }, klines1h] = await Promise.all([
+          this.deps.fetchKlines(symbol, '15m', 120),
+          this.deps.fetchKlines(symbol, '1h', 100).catch(() => ({ candles: [] as Candle[] })),
+        ]);
         if (!candles || candles.length < 40) continue;
 
-        const signal = generate1MinuteSignal(candles, symbol, DEFAULT_RISK_SETTINGS, news, '1m');
+        const signal = generate1MinuteSignal(
+          candles,
+          symbol,
+          DEFAULT_RISK_SETTINGS,
+          news,
+          '15m',
+          { candles15m: candles, candles1h: klines1h.candles }
+        );
         if (!this.isSignalEligibleForBroadcast(signal)) continue;
 
         const direction: 'LONG' | 'SHORT' = signal.type.includes('BUY') ? 'LONG' : 'SHORT';
         const expectedTrend = direction === 'LONG' ? 'BULLISH' : 'BEARISH';
 
-        // 4. Opposite-direction flip protection: after an SL or recent signal in opposite direction,
-        // require >= 45m cool-off OR ultra-high confluence (>=88%)
-        if (postSl && postSl.failedDirection !== direction && now - postSl.timestamp < 45 * 60 * 1000 && signal.confluenceScore < 88) {
+        // 4. Strict opposite-direction flip protection (zero confluence bypass)
+        if (postSl && postSl.failedDirection !== direction && now - postSl.timestamp < 90 * 60 * 1000) {
           continue;
         }
-        if (lastSym && lastSym.direction !== direction && now - lastSym.timestamp < 40 * 60 * 1000 && signal.confluenceScore < 86) {
+        if (lastSym && lastSym.direction !== direction && now - lastSym.timestamp < 60 * 60 * 1000) {
           continue;
         }
 
         const cooldownKey = `${symbol}:${direction}`;
         const lastSentAt = this.signalCooldowns.get(cooldownKey) || 0;
-        if (now - lastSentAt < 20 * 60 * 1000) continue;
+        if (now - lastSentAt < 30 * 60 * 1000) continue;
 
-        // 5. Real 5M Cross-Timeframe Verification (prevents 1m spike fakeouts against 5m structure)
+        // 5. Real 5M Cross-Timeframe Verification (strictly requires 5m alignment, zero confluence bypass)
         try {
           const klines5m = await this.deps.fetchKlines(symbol, '5m', 60);
           if (klines5m.candles && klines5m.candles.length >= 30) {
-            const sig5m = generate1MinuteSignal(klines5m.candles, symbol, DEFAULT_RISK_SETTINGS, news, '5m');
+            const sig5m = generate1MinuteSignal(
+              klines5m.candles,
+              symbol,
+              DEFAULT_RISK_SETTINGS,
+              news,
+              '5m',
+              { candles15m: candles, candles1h: klines1h.candles }
+            );
             const opposing5m =
               (direction === 'LONG' && (sig5m.type.includes('SELL') || sig5m.multiTimeframeStatus.tf1m === 'BEARISH')) ||
               (direction === 'SHORT' && (sig5m.type.includes('BUY') || sig5m.multiTimeframeStatus.tf1m === 'BULLISH'));
-            if (opposing5m || (sig5m.multiTimeframeStatus.tf1m !== expectedTrend && signal.confluenceScore < 88)) {
+            if (opposing5m || sig5m.multiTimeframeStatus.tf1m !== expectedTrend) {
               continue;
             }
           }
         } catch {
-          // Proceed with 1m aggregated 5m/15m checks if secondary fetch fails
+          // Proceed with 15m + 1h checks if secondary 5m fetch fails
         }
 
         this.signalCooldowns.set(cooldownKey, now);
@@ -971,8 +1001,18 @@ class Telegram247Service {
       finalSignal = input.signal as ScalpSignal;
       livePrice = input.signal.entryPrice;
     } else if (this.deps && ALLOWED_SCAN_PAIRS.includes(symbol as any)) {
-      const { candles, latestPrice } = await this.deps.fetchKlines(symbol, '1m', 240);
-      finalSignal = generate1MinuteSignal(candles, symbol, DEFAULT_RISK_SETTINGS, this.deps.getNews(), '1m');
+      const [{ candles, latestPrice }, klines1h] = await Promise.all([
+        this.deps.fetchKlines(symbol, '15m', 120),
+        this.deps.fetchKlines(symbol, '1h', 100).catch(() => ({ candles: [] as Candle[] })),
+      ]);
+      finalSignal = generate1MinuteSignal(
+        candles,
+        symbol,
+        DEFAULT_RISK_SETTINGS,
+        this.deps.getNews(),
+        '15m',
+        { candles15m: candles, candles1h: klines1h.candles }
+      );
       livePrice = latestPrice;
     }
 

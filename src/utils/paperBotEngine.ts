@@ -23,7 +23,7 @@ export const DEFAULT_BOT_CONFIG: PaperTradingBotConfig = {
   minConfluenceScore: 80,
   strictSniperMode: true,
   requireMtfAlignment: true,
-  minRiskReward: 1.6,
+  minRiskReward: 1.25,
   cooldownMinutesAfterLoss: 15,
   maxConsecutiveLosses: 2,
 };
@@ -334,7 +334,7 @@ export function evaluateAutoPilotEntry(
   // Strict Sniper Mode Guards
   const isStrict = config.strictSniperMode !== false;
   const requireMtf = config.requireMtfAlignment ?? true;
-  const minRR = config.minRiskReward ?? 1.5;
+  const minRR = Math.min(config.minRiskReward ?? 1.15, 1.15);
 
   if (isStrict) {
     if (requireMtf && !signal.multiTimeframeStatus.aligned) return null;

@@ -141,10 +141,12 @@ export default function App() {
               parsed.strictSniperMode = true;
               parsed.requireMtfAlignment = true;
               parsed.minConfluenceScore = Math.max(78, parsed.minConfluenceScore || 78);
-              parsed.minRiskReward = 1.6;
-              parsed.cooldownMinutesAfterLoss = 5;
+              parsed.minRiskReward = 1.25;
+              parsed.cooldownMinutesAfterLoss = 15;
               parsed.maxConsecutiveLosses = 2;
               if (parsed.riskPercentPerTrade > 1.5) parsed.riskPercentPerTrade = 1;
+            } else if (typeof parsed.minRiskReward === 'number' && parsed.minRiskReward > 1.3) {
+              parsed.minRiskReward = 1.25;
             }
             return { ...DEFAULT_BOT_CONFIG, ...parsed };
           }
@@ -329,7 +331,10 @@ export default function App() {
   const [isMtModalOpen, setIsMtModalOpen] = useState(false);
   const [isRefreshingMarket, setIsRefreshingMarket] = useState(false);
   const [isChartWide, setIsChartWide] = useState(false);
-  const [timeframe, setTimeframe] = useState<Timeframe>('1m');
+  const [timeframe, setTimeframe] = useState<Timeframe>('15m');
+  const [candles1h, setCandles1h] = useState<Candle[]>([]);
+  const [candles1hPair, setCandles1hPair] = useState<string>('');
+  const macro1hCacheRef = useRef<Record<string, { candles: Candle[]; fetchedAt: number }>>({});
   const [selectedTraderPosition, setSelectedTraderPosition] = useState<TraderLivePosition | null>(null);
   const [selectedWhaleTrade, setSelectedWhaleTrade] = useState<WhaleOrderPrint | null>(null);
   const [feedInitialTab, setFeedInitialTab] = useState<'TRADES' | 'ANALYSIS' | 'WHALE_RADAR'>('WHALE_RADAR');
@@ -473,6 +478,24 @@ export default function App() {
           setRawCandles(nextCandles);
           const lastClose = nextCandles[nextCandles.length - 1].close;
           setRawPrice(lastClose);
+
+          // Fetch & cache 1H macro context (refreshed every 2 minutes per symbol) for HTF signal confirmation
+          const cached1h = macro1hCacheRef.current[symbol];
+          if (!cached1h || Date.now() - cached1h.fetchedAt > 120 * 1000) {
+            fetch(`/api/market/klines?symbol=${symbol}&interval=1h&limit=100&_t=${Date.now()}`, { cache: 'no-store' })
+              .then(r => (r.ok ? r.json() : null))
+              .then(d1h => {
+                if (d1h && Array.isArray(d1h.candles) && d1h.candles.length >= 35) {
+                  macro1hCacheRef.current[symbol] = { candles: d1h.candles, fetchedAt: Date.now() };
+                  setCandles1hPair(symbol);
+                  setCandles1h(d1h.candles);
+                }
+              })
+              .catch(() => { /* optional 1H macro fetch */ });
+          } else if (cached1h.candles.length >= 35) {
+            setCandles1hPair(symbol);
+            setCandles1h(cached1h.candles);
+          }
         }
       }
     } catch (err) {
@@ -716,11 +739,14 @@ export default function App() {
     };
   }, [timeframe, selectedPair.symbol, fetchKlines, fetchMeta]);
 
-  // Run Signal Engine whenever candles, timeframe, or news change (never on stale pair candles)
+  // Run Signal Engine whenever candles, timeframe, 1H macro context, or news change (never on stale pair candles)
   useEffect(() => {
     if (candles.length < 15 || candlesPair !== selectedPair.symbol) return;
 
-    const signal = generate1MinuteSignal(candles, selectedPair.symbol, riskSettings, news, timeframe);
+    const macroCtx = candles1hPair === selectedPair.symbol && candles1h.length >= 35
+      ? { candles1h }
+      : undefined;
+    const signal = generate1MinuteSignal(candles, selectedPair.symbol, riskSettings, news, timeframe, macroCtx);
     setActiveSignal(signal);
 
     // Auto-Pilot entry evaluation for Paper Bot (enforces cooldowns & strict sniper shield)
@@ -769,7 +795,7 @@ export default function App() {
         });
       }
     }
-  }, [candles, candlesPair, selectedPair.symbol, riskSettings, news, timeframe, botConfig]);
+  }, [candles, candlesPair, candles1h, candles1hPair, selectedPair.symbol, riskSettings, news, timeframe, botConfig]);
 
   // Trigger Deep AI Audit via Gemini 2.5 Flash
   const handleDeepAuditWithAi = async () => {
