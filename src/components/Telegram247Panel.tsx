@@ -15,7 +15,7 @@ import {
   FlaskConical,
 } from 'lucide-react';
 import { ScalpSignal, TradingPairInfo } from '../types';
-import { isForexSymbol, getPairPrecision } from '../utils/signalEngine';
+import { isForexSymbol, getPairPrecision, calculatePositionMetrics } from '../utils/signalEngine';
 
 interface TelegramTrackedSignal {
   id: string;
@@ -28,6 +28,9 @@ interface TelegramTrackedSignal {
   tp2: number;
   confluenceScore: number;
   riskRewardRatio: number;
+  lotSize?: number;
+  formattedVolume?: string;
+  leverage?: number;
   openedAt: number;
   tp1Hit: boolean;
   status: string;
@@ -41,6 +44,21 @@ interface TelegramDeliveryLog {
   summaryFa: string;
   deliveredCount: number;
   status: 'SENT' | 'SKIPPED' | 'ERROR';
+}
+
+interface WalletClusterItem {
+  symbol: string;
+  coin: string;
+  dominantSide: 'LONG' | 'SHORT';
+  longWalletCount: number;
+  shortWalletCount: number;
+  longTotalUsd: number;
+  shortTotalUsd: number;
+  dominantCount: number;
+  opposingCount: number;
+  dominantTotalUsd: number;
+  dominancePct: number;
+  qualified?: boolean;
 }
 
 export interface TelegramStatusResponse {
@@ -59,11 +77,22 @@ export interface TelegramStatusResponse {
     autoSignalBroadcast: boolean;
     autoOutcomeUpdates: boolean;
     autoWhaleBroadcast: boolean;
+    autoWalletClusterBroadcast?: boolean;
+    minWalletClusterCount?: number;
+    walletRequireTrendAlign?: boolean;
     minConfluence: number;
     scanPairs: string[];
+    leverage?: number;
+    accountBalance?: number;
+    riskPercentagePerTrade?: number;
   };
   allowedPairs: string[];
   activeTrackedSignals: TelegramTrackedSignal[];
+  walletClusters?: {
+    scannedWalletsCount: number;
+    scannedAt: number;
+    clusters: WalletClusterItem[];
+  } | null;
   recentLogs: TelegramDeliveryLog[];
 }
 
@@ -101,6 +130,19 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
   const [testSide, setTestSide] = useState<'BUY' | 'SELL'>('BUY');
   const [testResult, setTestResult] = useState<TestSignalResult | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [balanceInput, setBalanceInput] = useState<string>('1000');
+  const [leverageInput, setLeverageInput] = useState<string>('500');
+  const [scanningWallets, setScanningWallets] = useState(false);
+  const [scanningWallets, setScanningWallets] = useState(false);
+
+  useEffect(() => {
+    if (status?.settings.accountBalance !== undefined) {
+      setBalanceInput(String(status.settings.accountBalance));
+    }
+    if (status?.settings.leverage !== undefined) {
+      setLeverageInput(String(status.settings.leverage));
+    }
+  }, [status?.settings.accountBalance, status?.settings.leverage]);
 
   useEffect(() => {
     setTestSymbol(currentPair.symbol);
@@ -161,6 +203,32 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
     }
     const next = exists ? current.filter(s => s !== sym) : [...current, sym];
     updateSettings({ scanPairs: next });
+  };
+
+  const handleRefreshWalletClusters = async () => {
+    if (scanningWallets) return;
+    setScanningWallets(true);
+    try {
+      await fetch('/api/telegram/wallet-clusters?force=1');
+      await fetchStatus();
+    } catch {
+      // ignore transient error
+    } finally {
+      setScanningWallets(false);
+    }
+  };
+
+  const handleRefreshWalletClusters = async () => {
+    if (scanningWallets) return;
+    setScanningWallets(true);
+    try {
+      await fetch('/api/telegram/wallet-clusters?force=1');
+      await fetchStatus();
+    } catch {
+      // ignore transient error
+    } finally {
+      setScanningWallets(false);
+    }
   };
 
   const handleBroadcastNow = async () => {
@@ -403,24 +471,58 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
               const pfx = isForexSymbol(testResult.symbol) ? '' : '$';
               const dec = getPairPrecision(testResult.symbol, testResult.entryPrice);
               const fmt = (val?: number) => val !== undefined ? `${pfx}${val.toFixed(dec)}` : '—';
+              const testMetrics = (testResult.stopLoss !== undefined && testResult.tp1 !== undefined && testResult.tp2 !== undefined)
+                ? calculatePositionMetrics({
+                    pair: testResult.symbol,
+                    entryPrice: testResult.entryPrice,
+                    stopLoss: testResult.stopLoss,
+                    tp1: testResult.tp1,
+                    tp2: testResult.tp2,
+                    accountBalance: status?.settings.accountBalance ?? 1000,
+                    riskPercentagePerTrade: status?.settings.riskPercentagePerTrade ?? 1,
+                    leverage: status?.settings.leverage ?? 500,
+                  })
+                : null;
               return (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-emerald-500/20 font-mono text-[11px]" dir="ltr">
-                  <div className="bg-[#0a131f] px-2.5 py-1.5 border border-emerald-500/30">
-                    <span className="text-[#94a3b8] block text-[10px]">Entry ({testResult.symbol})</span>
-                    <strong className="text-white">{fmt(testResult.entryPrice)}</strong>
+                <div className="flex flex-col gap-2 pt-2 border-t border-emerald-500/20">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]" dir="ltr">
+                    <div className="bg-[#0a131f] px-2.5 py-1.5 border border-emerald-500/30">
+                      <span className="text-[#94a3b8] block text-[10px]">Entry ({testResult.symbol})</span>
+                      <strong className="text-white">{fmt(testResult.entryPrice)}</strong>
+                    </div>
+                    <div className="bg-[#0a131f] px-2.5 py-1.5 border border-rose-500/30">
+                      <span className="text-rose-400 block text-[10px]">Test SL</span>
+                      <strong className="text-rose-300">{fmt(testResult.stopLoss)}</strong>
+                    </div>
+                    <div className="bg-[#0a131f] px-2.5 py-1.5 border border-emerald-500/30">
+                      <span className="text-emerald-400 block text-[10px]">Test TP1</span>
+                      <strong className="text-emerald-300">{fmt(testResult.tp1)}</strong>
+                    </div>
+                    <div className="bg-[#0a131f] px-2.5 py-1.5 border border-cyan-500/30">
+                      <span className="text-cyan-400 block text-[10px]">Test TP2</span>
+                      <strong className="text-cyan-300">{fmt(testResult.tp2)}</strong>
+                    </div>
                   </div>
-                  <div className="bg-[#0a131f] px-2.5 py-1.5 border border-rose-500/30">
-                    <span className="text-rose-400 block text-[10px]">Test SL</span>
-                    <strong className="text-rose-300">{fmt(testResult.stopLoss)}</strong>
-                  </div>
-                  <div className="bg-[#0a131f] px-2.5 py-1.5 border border-emerald-500/30">
-                    <span className="text-emerald-400 block text-[10px]">Test TP1</span>
-                    <strong className="text-emerald-300">{fmt(testResult.tp1)}</strong>
-                  </div>
-                  <div className="bg-[#0a131f] px-2.5 py-1.5 border border-cyan-500/30">
-                    <span className="text-cyan-400 block text-[10px]">Test TP2</span>
-                    <strong className="text-cyan-300">{fmt(testResult.tp2)}</strong>
-                  </div>
+                  {testMetrics && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px] bg-[#0a131f] p-2 border border-sky-500/25">
+                      <div>
+                        <span className="text-[#94a3b8] font-sans block text-[10px]">حجم معامله (Lot):</span>
+                        <strong className="text-emerald-300">{testMetrics.formattedVolume}</strong>
+                      </div>
+                      <div>
+                        <span className="text-[#94a3b8] font-sans block text-[10px]">اهرم / مارجین:</span>
+                        <strong className="text-sky-300">1:{testMetrics.leverage} (${testMetrics.requiredMarginUsd})</strong>
+                      </div>
+                      <div>
+                        <span className="text-[#94a3b8] font-sans block text-[10px]">ریسک SL:</span>
+                        <strong className="text-rose-300">-{testMetrics.slAccountLossPct}% (-{testMetrics.slMarginRoiPct}% ROI)</strong>
+                      </div>
+                      <div>
+                        <span className="text-[#94a3b8] font-sans block text-[10px]">سود TP1 / TP2:</span>
+                        <strong className="text-emerald-300">+{testMetrics.tp1AccountProfitPct}% / +{testMetrics.tp2AccountProfitPct}%</strong>
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })()}
@@ -581,8 +683,8 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
 
           <label className="flex items-center justify-between p-2.5 bg-[#0e141f] border border-[#222f42] cursor-pointer">
             <div className="flex flex-col">
-              <span className="font-bold text-white">اعلام خودکار تاچ TP1 (ریسک‌فری)، TP2 و حد ضرر</span>
-              <span className="text-[10px] text-[#94a3b8]">پایش پیوسته قیمت لایو و اطلاع‌رسانی لحظه‌ای به تلگرام</span>
+              <span className="font-bold text-white">اعلام خودکار حد ضرر (SL)، TP1 و TP2 با درصد سود و لات</span>
+              <span className="text-[10px] text-[#94a3b8]">پایش پیوسته هر ۱۰ ثانیه و ارسال فوری گزارش لات، اهرم و درصد سود/ضرر</span>
             </div>
             <input
               type="checkbox"
@@ -594,7 +696,166 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
 
           <div className="px-3 py-2 bg-[#0e141f] border border-sky-500/30 text-[11px] text-[#94a3b8] flex items-center justify-between">
             <span>حالت پیام‌رسانی ربات تلگرام:</span>
-            <strong className="text-sky-300">فقط سیگنال‌های ۲۴/۷ و گزارش TP/SL (رادار نهنگ غیرفعال ✅)</strong>
+            <strong className="text-sky-300">سیگنال اسنایپر ۲۴/۷ + اجماع کیف پول‌های واقعی (حداقل {status?.settings.minWalletClusterCount ?? 3} نفر)</strong>
+          </div>
+
+          {/* Smart-Wallet Cluster Consensus Controls */}
+          <div className="bg-[#0e141f] border border-emerald-500/35 p-3 flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex items-center gap-2 cursor-pointer flex-1">
+                <input
+                  type="checkbox"
+                  checked={status?.settings.autoWalletClusterBroadcast ?? true}
+                  onChange={(e) => updateSettings({ autoWalletClusterBroadcast: e.target.checked })}
+                  className="w-4 h-4 accent-emerald-400"
+                />
+                <div className="flex flex-col">
+                  <span className="font-bold text-white">سیگنال اجماع کیف پول‌های برتر (Hyperliquid)</span>
+                  <span className="text-[10px] text-[#94a3b8]">فقط در صورت خرید/فروش هم‌زمان حداقل {status?.settings.minWalletClusterCount ?? 3} کیف پول سودده + اکثریت خالص</span>
+                </div>
+              </label>
+              <button
+                type="button"
+                onClick={handleRefreshWalletClusters}
+                disabled={scanningWallets}
+                className="px-2 py-1 bg-[#141b27] hover:bg-[#1e293b] border border-emerald-500/40 text-emerald-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${scanningWallets ? 'animate-spin' : ''}`} />
+                <span>اسکن زنده</span>
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-[#94a3b8]">حداقل تعداد کیف پول هم‌جهت (شرط ورود):</span>
+              <strong className="text-emerald-300 font-mono">{status?.settings.minWalletClusterCount ?? 3} کیف پول</strong>
+            </div>
+            <div className="grid grid-cols-5 gap-1.5 font-mono">
+              {[2, 3, 4, 5, 7].map(cnt => (
+                <button
+                  key={cnt}
+                  type="button"
+                  onClick={() => updateSettings({ minWalletClusterCount: cnt })}
+                  className={`py-1.5 text-[11px] font-bold border transition-all cursor-pointer ${
+                    (status?.settings.minWalletClusterCount ?? 3) === cnt
+                      ? 'bg-emerald-700 text-white border-emerald-400'
+                      : 'bg-[#141b27] border-[#222f42] text-[#94a3b8] hover:text-white'
+                  }`}
+                >
+                  ≥{cnt} نفر{cnt === 3 ? ' ★' : ''}
+                </button>
+              ))}
+            </div>
+
+            <label className="flex items-center justify-between pt-1 border-t border-[#1e2a3b] cursor-pointer text-[11px]">
+              <span className="text-[#cbd5e1]">شرط تاییدیه روند تکنیکال 5M/15M (جلوگیری از ورود اشتباه/دیرهنگام):</span>
+              <input
+                type="checkbox"
+                checked={status?.settings.walletRequireTrendAlign ?? true}
+                onChange={(e) => updateSettings({ walletRequireTrendAlign: e.target.checked })}
+                className="w-4 h-4 accent-sky-400"
+              />
+            </label>
+          </div>
+
+          {/* Leverage, Account Balance & Risk % Controls for Telegram Signals & SL/TP Reports */}
+          <div className="bg-[#0e141f] border border-[#222f42] p-3 flex flex-col gap-2.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-bold text-white">تنظیم اهرم (Leverage)، لات و درصد سود تلگرام:</span>
+              <strong className="text-sky-300 font-mono">
+                1:{status?.settings.leverage ?? 500} | ${status?.settings.accountBalance ?? 1000} | {status?.settings.riskPercentagePerTrade ?? 1}%
+              </strong>
+            </div>
+
+            <div className="grid grid-cols-5 gap-1.5 font-mono">
+              {[50, 100, 200, 500, 1000].map(lev => (
+                <button
+                  key={lev}
+                  type="button"
+                  onClick={() => updateSettings({ leverage: lev })}
+                  className={`py-1.5 text-[11px] font-bold border transition-all cursor-pointer ${
+                    (status?.settings.leverage ?? 500) === lev
+                      ? 'bg-sky-700 text-white border-sky-400'
+                      : 'bg-[#141b27] border-[#222f42] text-[#94a3b8] hover:text-white'
+                  }`}
+                >
+                  1:{lev}{lev === 500 ? ' ★' : ''}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] text-[#94a3b8] shrink-0">اهرم دلخواه:</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={2000}
+                  value={leverageInput}
+                  onChange={(e) => setLeverageInput(e.target.value)}
+                  onBlur={() => {
+                    const v = Math.round(Number(leverageInput));
+                    if (Number.isFinite(v) && v >= 1 && v <= 2000 && v !== status?.settings.leverage) {
+                      updateSettings({ leverage: v });
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      const v = Math.round(Number(leverageInput));
+                      if (Number.isFinite(v) && v >= 1 && v <= 2000) {
+                        updateSettings({ leverage: v });
+                      }
+                    }
+                  }}
+                  className="w-full bg-[#141b27] border border-[#222f42] px-2 py-1 text-white font-mono text-[11px]"
+                  dir="ltr"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] text-[#94a3b8] shrink-0">بالانس ($):</span>
+                <input
+                  type="number"
+                  min={10}
+                  max={10000000}
+                  value={balanceInput}
+                  onChange={(e) => setBalanceInput(e.target.value)}
+                  onBlur={() => {
+                    const v = Number(balanceInput);
+                    if (Number.isFinite(v) && v >= 10 && v !== status?.settings.accountBalance) {
+                      updateSettings({ accountBalance: Number(v.toFixed(2)) });
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      const v = Number(balanceInput);
+                      if (Number.isFinite(v) && v >= 10) {
+                        updateSettings({ accountBalance: Number(v.toFixed(2)) });
+                      }
+                    }
+                  }}
+                  className="w-full bg-[#141b27] border border-[#222f42] px-2 py-1 text-white font-mono text-[11px]"
+                  dir="ltr"
+                />
+              </div>
+
+              <div className="flex items-center gap-1 font-mono">
+                <span className="text-[10px] text-[#94a3b8] font-sans shrink-0">ریسک:</span>
+                {[0.5, 1, 1.5, 2].map(r => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => updateSettings({ riskPercentagePerTrade: r })}
+                    className={`flex-1 py-1 text-[10px] font-bold border cursor-pointer ${
+                      (status?.settings.riskPercentagePerTrade ?? 1) === r
+                        ? 'bg-emerald-700 text-white border-emerald-400'
+                        : 'bg-[#141b27] border-[#222f42] text-[#94a3b8] hover:text-white'
+                    }`}
+                  >
+                    {r}%
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
 
           <div>
@@ -661,7 +922,7 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
                 {status.activeTrackedSignals.map(sig => (
                   <div
                     key={sig.id}
-                    className="bg-[#0e141f] border border-[#1e2a3b] p-2 flex items-center justify-between text-[11px] font-mono"
+                    className="bg-[#0e141f] border border-[#1e2a3b] p-2 flex items-center justify-between text-[11px] font-mono gap-2 flex-wrap"
                   >
                     <div className="flex items-center gap-2">
                       <span className={`px-1.5 py-0.5 text-[9px] font-bold ${
@@ -671,11 +932,128 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
                       </span>
                       <strong className="text-white">{sig.symbol}</strong>
                       <span className="text-[#94a3b8]">@{sig.entryPrice}</span>
+                      {(sig.formattedVolume || sig.lotSize) && (
+                        <span className="px-1.5 py-0.5 bg-[#141b27] border border-[#222f42] text-emerald-300 text-[10px]">
+                          {sig.formattedVolume || `${sig.lotSize} Lot`} | 1:{sig.leverage ?? status.settings.leverage ?? 500}
+                        </span>
+                      )}
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="text-cyan-300">{sig.confluenceScore}%</span>
                       <span className="text-[10px] font-sans text-emerald-400">
                         {sig.tp1Hit ? 'TP1 تاچ ✅' : 'فعال ⏳'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Real Live Hyperliquid Smart-Wallet Clusters Preview */}
+          <div className="bg-[#141b27] border border-[#222f42] p-3.5 flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-white flex items-center gap-1.5">
+                <Users className="w-4 h-4 text-sky-400" />
+                <span>اجماع لحظه‌ای کیف پول‌های واقعی برتر ({status?.walletClusters?.scannedWalletsCount ?? 0} والت)</span>
+              </span>
+              <button
+                type="button"
+                onClick={handleRefreshWalletClusters}
+                disabled={scanningWallets}
+                className="text-[10px] text-sky-300 hover:underline font-mono flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${scanningWallets ? 'animate-spin' : ''}`} />
+                <span>بروزرسانی</span>
+              </button>
+            </div>
+
+            {!status?.walletClusters || status.walletClusters.clusters.length === 0 ? (
+              <div className="p-3 text-center text-[11px] text-[#94a3b8] bg-[#0e141f] border border-[#1e2a3b]">
+                در حال اسکن کیف پول‌های سودده آنچین Hyperliquid... (روی «بروزرسانی» کلیک کنید)
+              </div>
+            ) : (
+              <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                {status.walletClusters.clusters.slice(0, 6).map(c => (
+                  <div
+                    key={c.symbol}
+                    className={`bg-[#0e141f] border p-2 flex items-center justify-between text-[11px] font-mono gap-2 flex-wrap ${
+                      c.qualified ? 'border-emerald-500/50' : 'border-[#1e2a3b] opacity-75'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className={`px-1.5 py-0.5 text-[9px] font-bold ${
+                        c.dominantSide === 'LONG' ? 'bg-emerald-950 text-emerald-300' : 'bg-rose-950 text-rose-300'
+                      }`}>
+                        {c.dominantSide}
+                      </span>
+                      <strong className="text-white">{c.symbol}</strong>
+                      <span className="text-[#94a3b8]">
+                        {c.longWalletCount} خرید / {c.shortWalletCount} فروش
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-cyan-300">
+                        ${(c.dominantTotalUsd / 1_000_000).toFixed(2)}M ({c.dominancePct}%)
+                      </span>
+                      <span className={`text-[10px] font-sans font-bold ${c.qualified ? 'text-emerald-400' : 'text-amber-300'}`}>
+                        {c.qualified ? `تایید ≥${status.settings.minWalletClusterCount} ✅` : 'زیر حد نصاب'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Real Live Hyperliquid Smart-Wallet Clusters Preview */}
+          <div className="bg-[#141b27] border border-[#222f42] p-3.5 flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-white flex items-center gap-1.5">
+                <Users className="w-4 h-4 text-sky-400" />
+                <span>اجماع لحظه‌ای کیف پول‌های واقعی برتر ({status?.walletClusters?.scannedWalletsCount ?? 0} والت)</span>
+              </span>
+              <button
+                type="button"
+                onClick={handleRefreshWalletClusters}
+                disabled={scanningWallets}
+                className="text-[10px] text-sky-300 hover:underline font-mono flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${scanningWallets ? 'animate-spin' : ''}`} />
+                <span>بروزرسانی</span>
+              </button>
+            </div>
+
+            {!status?.walletClusters || status.walletClusters.clusters.length === 0 ? (
+              <div className="p-3 text-center text-[11px] text-[#94a3b8] bg-[#0e141f] border border-[#1e2a3b]">
+                در حال اسکن کیف پول‌های سودده آنچین Hyperliquid... (روی «بروزرسانی» کلیک کنید)
+              </div>
+            ) : (
+              <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                {status.walletClusters.clusters.slice(0, 6).map(c => (
+                  <div
+                    key={c.symbol}
+                    className={`bg-[#0e141f] border p-2 flex items-center justify-between text-[11px] font-mono gap-2 flex-wrap ${
+                      c.qualified ? 'border-emerald-500/50' : 'border-[#1e2a3b] opacity-75'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className={`px-1.5 py-0.5 text-[9px] font-bold ${
+                        c.dominantSide === 'LONG' ? 'bg-emerald-950 text-emerald-300' : 'bg-rose-950 text-rose-300'
+                      }`}>
+                        {c.dominantSide}
+                      </span>
+                      <strong className="text-white">{c.symbol}</strong>
+                      <span className="text-[#94a3b8]">
+                        {c.longWalletCount} خرید / {c.shortWalletCount} فروش
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-cyan-300">
+                        ${(c.dominantTotalUsd / 1_000_000).toFixed(2)}M ({c.dominancePct}%)
+                      </span>
+                      <span className={`text-[10px] font-sans font-bold ${c.qualified ? 'text-emerald-400' : 'text-amber-300'}`}>
+                        {c.qualified ? `تایید ≥${status.settings.minWalletClusterCount} ✅` : 'زیر حد نصاب'}
                       </span>
                     </div>
                   </div>

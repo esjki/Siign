@@ -1,6 +1,7 @@
 import React from 'react';
 import { RiskManagementSettings, ScalpSignal } from '../types';
-import { X, ShieldCheck, ShieldAlert, DollarSign, Percent, AlertTriangle, Zap, Volume2, Radio } from 'lucide-react';
+import { X, ShieldCheck, AlertTriangle, Zap, Volume2, Radio } from 'lucide-react';
+import { calculatePositionMetrics } from '../utils/signalEngine';
 
 interface RiskCalculatorModalProps {
   isOpen: boolean;
@@ -21,21 +22,27 @@ export const RiskCalculatorModal: React.FC<RiskCalculatorModalProps> = ({
 }) => {
   if (!isOpen) return null;
 
-  const maxLossUsd = (settings.accountBalance * settings.riskPercentagePerTrade) / 100;
-  
-  const slDelta = activeSignal ? Math.abs(activeSignal.entryPrice - activeSignal.stopLoss) : (currentPrice * 0.005);
-  const slPercent = currentPrice > 0 ? (slDelta / currentPrice) : 0.005;
-  const positionSizeUsd = slPercent > 0 ? (maxLossUsd / slPercent) : 100;
-  const positionSizeUnits = currentPrice > 0 ? (positionSizeUsd / currentPrice) : 0.01;
-  const isGoldPair = activeSignal ? (activeSignal.pair === 'XAUUSD' || activeSignal.pair.includes('GOLD')) : (currentPrice > 1000);
-  const isForexPair = activeSignal ? (activeSignal.pair.includes('EUR') || activeSignal.pair.includes('GBP')) : (currentPrice > 0.5 && currentPrice < 3);
-  const positionLots = isGoldPair 
-    ? (positionSizeUnits / 100) 
-    : isForexPair 
-      ? (positionSizeUnits / 100000) 
-      : positionSizeUnits;
-  const requiredMarginUsd = positionSizeUsd / settings.leverage;
-  const marginRequirementPercent = (100 / settings.leverage);
+  const inferredPair = activeSignal?.pair || (currentPrice > 1000 && currentPrice < 10000 ? 'XAUUSD' : currentPrice < 5 || (currentPrice > 100 && currentPrice < 250) ? 'EURUSD' : 'BTCUSDT');
+  const entry = activeSignal?.entryPrice || Math.max(1e-6, currentPrice);
+  const stopLoss = activeSignal?.stopLoss ?? entry * 0.995;
+  const tp1 = activeSignal?.tp1 ?? entry * 1.0075;
+  const tp2 = activeSignal?.tp2 ?? entry * 1.0125;
+
+  const posMetrics = calculatePositionMetrics({
+    pair: inferredPair,
+    entryPrice: entry,
+    stopLoss,
+    tp1,
+    tp2,
+    accountBalance: settings.accountBalance,
+    riskPercentagePerTrade: settings.riskPercentagePerTrade,
+    leverage: settings.leverage,
+  });
+
+  const maxLossUsd = posMetrics.riskAmountUsd;
+  const positionSizeUsd = posMetrics.positionSizeUsd;
+  const requiredMarginUsd = posMetrics.requiredMarginUsd;
+  const marginRequirementPercent = 100 / posMetrics.leverage;
 
   const isHighRisk = settings.riskPercentagePerTrade > 2;
   const isUserLeverage500 = settings.leverage === 500;
@@ -212,20 +219,18 @@ export const RiskCalculatorModal: React.FC<RiskCalculatorModalProps> = ({
               <div className="p-2.5 bg-[#141820] border border-[#2d3748] flex flex-col">
                 <span className="text-[#a0aec0] text-[10px] font-sans">حجم مجاز معامله:</span>
                 <span className="text-[#48bb78] font-bold text-base mt-0.5">
-                  {isGoldPair 
-                    ? `${positionLots.toFixed(2)} Lot (طلا)` 
-                    : isForexPair 
-                      ? `${positionLots.toFixed(2)} Lot (فارکس)` 
-                      : `${positionSizeUnits.toFixed(4)} واحد`}
+                  {posMetrics.formattedVolume}
                 </span>
-                <span className="text-[10px] text-[#718096] font-sans">ارزش کل: ${positionSizeUsd.toLocaleString(undefined, { maximumFractionDigits: 1 })}</span>
+                <span className="text-[10px] text-[#718096] font-sans">
+                  ارزش کل: ${positionSizeUsd.toLocaleString(undefined, { maximumFractionDigits: 1 })} | سود TP1: +{posMetrics.tp1AccountProfitPct}%
+                </span>
               </div>
 
               {/* Required Margin with 1:500 */}
               <div className="p-2.5 bg-[#141820] border border-[#2d3748] flex flex-col">
                 <span className="text-[#a0aec0] text-[10px] font-sans">مارجین مسدود شده (ودیعه):</span>
                 <span className="text-[#38bdf8] font-bold text-base mt-0.5">${requiredMarginUsd.toFixed(2)}</span>
-                <span className="text-[10px] text-[#718096] font-sans">فقط {marginRequirementPercent.toFixed(2)}٪ با اهرم 1:{settings.leverage}</span>
+                <span className="text-[10px] text-[#718096] font-sans">فقط {marginRequirementPercent.toFixed(2)}٪ با اهرم 1:{posMetrics.leverage}</span>
               </div>
             </div>
           </div>

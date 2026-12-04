@@ -1,14 +1,22 @@
 import fs from 'fs';
 import path from 'path';
 import { Candle, MarketNewsItem, RiskManagementSettings, ScalpSignal } from '../src/types';
-import { generate1MinuteSignal } from '../src/utils/signalEngine';
+import { generate1MinuteSignal, calculatePositionMetrics } from '../src/utils/signalEngine';
+import { computeAllIndicators } from '../src/utils/indicators';
+import { walletClusterScanner, WalletClusterSnapshot } from './walletClusterScanner';
 
 export interface TelegramScannerSettings {
   autoSignalBroadcast: boolean;
   autoOutcomeUpdates: boolean;
   autoWhaleBroadcast: boolean;
+  autoWalletClusterBroadcast: boolean;
+  minWalletClusterCount: number;
+  walletRequireTrendAlign: boolean;
   minConfluence: number;
   scanPairs: string[];
+  leverage: number;
+  accountBalance: number;
+  riskPercentagePerTrade: number;
 }
 
 export interface TrackedTelegramSignal {
@@ -22,6 +30,11 @@ export interface TrackedTelegramSignal {
   tp2: number;
   confluenceScore: number;
   riskRewardRatio: number;
+  lotSize: number;
+  formattedVolume: string;
+  leverage: number;
+  positionSizeUsd: number;
+  accountBalance: number;
   openedAt: number;
   tp1Hit: boolean;
   status: 'ACTIVE' | 'TP1_HIT' | 'TP2_HIT' | 'SL_HIT' | 'BREAKEVEN_EXIT';
@@ -81,9 +94,9 @@ function isForexSymbol(symbol: string): boolean {
 const STATE_FILE_PATH = path.resolve(process.cwd(), '.telegram-bot-state.json');
 
 const DEFAULT_RISK_SETTINGS: RiskManagementSettings = {
-  accountBalance: 10000,
+  accountBalance: 1000,
   riskPercentagePerTrade: 1,
-  leverage: 100,
+  leverage: 500,
   maxOpenTrades: 3,
   stopLossMode: 'ATR_DYNAMIC',
   trailingStopEnabled: true,
@@ -95,6 +108,7 @@ interface PersistedTelegramState {
   subscribers: string[];
   settings: TelegramScannerSettings;
   lastUpdateOffset: number;
+  trackedSignals?: TrackedTelegramSignal[];
 }
 
 function escapeHtml(text: string | number | undefined | null): string {
@@ -154,12 +168,19 @@ class Telegram247Service {
     autoSignalBroadcast: true,
     autoOutcomeUpdates: true,
     autoWhaleBroadcast: false,
+    autoWalletClusterBroadcast: true,
+    minWalletClusterCount: 3,
+    walletRequireTrendAlign: true,
     minConfluence: 82,
     scanPairs: ['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'EURJPY', 'BTCUSDT', 'ETHUSDT'],
+    leverage: 500,
+    accountBalance: 1000,
+    riskPercentagePerTrade: 1,
   };
 
   private trackedSignals: TrackedTelegramSignal[] = [];
   private signalCooldowns = new Map<string, number>();
+  private walletClusterCooldowns = new Map<string, number>();
   private symbolCooldowns = new Map<string, { timestamp: number; direction: 'LONG' | 'SHORT' }>();
   private postSlLocks = new Map<string, { timestamp: number; failedDirection: 'LONG' | 'SHORT' }>();
   private sentWhaleIds = new Set<string>();
@@ -193,6 +214,15 @@ class Telegram247Service {
     return Array.from(this.subscribers);
   }
 
+  private getEffectiveRiskSettings(): RiskManagementSettings {
+    return {
+      ...DEFAULT_RISK_SETTINGS,
+      accountBalance: this.settings.accountBalance,
+      riskPercentagePerTrade: this.settings.riskPercentagePerTrade,
+      leverage: this.settings.leverage,
+    };
+  }
+
   private loadState() {
     try {
       if (!fs.existsSync(STATE_FILE_PATH)) return;
@@ -209,6 +239,15 @@ class Telegram247Service {
         if (typeof s.autoSignalBroadcast === 'boolean') this.settings.autoSignalBroadcast = s.autoSignalBroadcast;
         if (typeof s.autoOutcomeUpdates === 'boolean') this.settings.autoOutcomeUpdates = s.autoOutcomeUpdates;
         this.settings.autoWhaleBroadcast = false;
+        if (typeof s.autoWalletClusterBroadcast === 'boolean') {
+          this.settings.autoWalletClusterBroadcast = s.autoWalletClusterBroadcast;
+        }
+        if (typeof s.minWalletClusterCount === 'number' && Number.isFinite(s.minWalletClusterCount)) {
+          this.settings.minWalletClusterCount = Math.min(10, Math.max(2, Math.round(s.minWalletClusterCount)));
+        }
+        if (typeof s.walletRequireTrendAlign === 'boolean') {
+          this.settings.walletRequireTrendAlign = s.walletRequireTrendAlign;
+        }
         if (typeof s.minConfluence === 'number' && s.minConfluence >= 65 && s.minConfluence <= 95) {
           this.settings.minConfluence = Math.round(s.minConfluence);
         }
@@ -216,6 +255,18 @@ class Telegram247Service {
           const valid = s.scanPairs.filter((p): p is string => ALLOWED_SCAN_PAIRS.includes(p as any));
           if (valid.length > 0) this.settings.scanPairs = valid;
         }
+        if (typeof s.leverage === 'number' && Number.isFinite(s.leverage) && s.leverage >= 1 && s.leverage <= 2000) {
+          this.settings.leverage = Math.round(s.leverage);
+        }
+        if (typeof s.accountBalance === 'number' && Number.isFinite(s.accountBalance) && s.accountBalance >= 10) {
+          this.settings.accountBalance = Number(s.accountBalance.toFixed(2));
+        }
+        if (typeof s.riskPercentagePerTrade === 'number' && Number.isFinite(s.riskPercentagePerTrade) && s.riskPercentagePerTrade >= 0.1 && s.riskPercentagePerTrade <= 10) {
+          this.settings.riskPercentagePerTrade = Number(s.riskPercentagePerTrade.toFixed(2));
+        }
+      }
+      if (Array.isArray(parsed.trackedSignals)) {
+        this.trackedSignals = parsed.trackedSignals.slice(0, 20);
       }
       if (typeof parsed.lastUpdateOffset === 'number' && Number.isFinite(parsed.lastUpdateOffset)) {
         this.lastUpdateOffset = parsed.lastUpdateOffset;
@@ -231,6 +282,7 @@ class Telegram247Service {
         subscribers: Array.from(this.subscribers),
         settings: this.settings,
         lastUpdateOffset: this.lastUpdateOffset,
+        trackedSignals: this.trackedSignals.slice(0, 20),
       };
       fs.writeFileSync(STATE_FILE_PATH, JSON.stringify(payload, null, 2), 'utf8');
     } catch {
@@ -266,10 +318,16 @@ class Telegram247Service {
 
     this.outcomeTimer = setInterval(() => {
       void this.checkTrackedOutcomes();
-    }, 20 * 1000);
+    }, 10 * 1000);
 
-    // Whale radar intentionally disabled so Telegram bot stays signals-only
-    this.whaleTimer = null;
+    // Real on-chain Hyperliquid Smart-Wallet Cluster scanner (>= N winning wallets consensus)
+    setTimeout(() => {
+      void this.scanAndBroadcastWalletClusters();
+    }, 12000);
+
+    this.whaleTimer = setInterval(() => {
+      void this.scanAndBroadcastWalletClusters();
+    }, 90 * 1000);
 
     this.pushLog({
       kind: 'SYSTEM',
@@ -328,7 +386,13 @@ class Telegram247Service {
         commands: [
           { command: 'start', description: 'فعال‌سازی دریافت سیگنال‌های ۲۴ ساعته' },
           { command: 'signal', description: 'دریافت فوری سیگنال (مثال: /signal XAUUSD یا USDJPY)' },
+          { command: 'wallets', description: 'مشاهده اجماع کیف پول‌های برتر (حداقل ۳ کیف پول)' },
+          { command: 'minwallets', description: 'تنظیم حداقل تعداد کیف پول (مثال: /minwallets 3)' },
+          { command: 'wallets_on', description: 'روشن کردن سیگنال اجماع کیف پول‌ها' },
+          { command: 'wallets_off', description: 'خاموش کردن سیگنال کیف پول‌ها' },
           { command: 'status', description: 'وضعیت اسکنر ۲۴ ساعته و سیگنال‌های باز' },
+          { command: 'leverage', description: 'تغییر اهرم محاسبه لات و سود (مثال: /leverage 500)' },
+          { command: 'risk', description: 'تنظیم بالانس و ریسک (مثال: /risk 1000 1)' },
           { command: 'chatid', description: 'نمایش شناسه عددی Chat ID شما' },
           { command: 'alerts_on', description: 'روشن کردن هشدار خودکار' },
           { command: 'alerts_off', description: 'توقف موقت هشدار خودکار' },
@@ -424,6 +488,9 @@ class Telegram247Service {
         ],
         [
           { text: '🇪🇺🇯🇵 EURJPY', callback_data: 'signal:EURJPY' },
+          { text: '🐋 اجماع کیف پول‌ها (≥3)', callback_data: 'action:wallets' },
+        ],
+        [
           { text: '🛡️ وضعیت ربات ۲۴/۷', callback_data: 'action:status' },
         ],
       ],
@@ -442,12 +509,8 @@ class Telegram247Service {
       if (data.startsWith('signal:')) {
         const sym = data.replace('signal:', '').toUpperCase();
         await this.replyWithLiveSignal(chatId, sym);
-      } else if (data === 'action:whales') {
-        await this.sendMessage(
-          chatId,
-          '📡 رادار نهنگ‌ها در ربات غیرفعال شده است و این ربات صرفاً سیگنال‌های معاملاتی زنده را ارسال می‌کند.',
-          this.buildQuickMenuKeyboard()
-        );
+      } else if (data === 'action:wallets' || data === 'action:whales') {
+        await this.replyWithWalletClusters(chatId);
       } else if (data === 'action:status') {
         await this.replyWithStatus(chatId);
       }
@@ -473,11 +536,12 @@ class Telegram247Service {
       const welcome = [
         '🚀 <b>ربات سیگنال اسنایپر ۲۴ ساعته متصل شد!</b>',
         '',
-        'از این لحظه حتی زمانی که مرورگر شما بسته باشد، سرور ۲۴ ساعته بازارها را رصد کرده و فقط سیگنال‌های معاملاتی دقیق را برای شما ارسال می‌کند:',
-        '• <b>سیگنال‌های دقیق تایم‌فریم 15M با تایید روند 1H و 5M</b> (طلا، جفت‌ارزهای اصلی فارکس و کریپتو — فیلترشده با سپر ضدضرر و پولبک)',
-        '• <b>اعلام لحظه‌ای تاچ شدن TP1 (ریسک‌فری)</b>، TP2 و حد ضرر',
+        'از این لحظه حتی زمانی که مرورگر شما بسته باشد، سرور ۲۴ ساعته بازارها را رصد کرده و سیگنال‌های معاملاتی دقیق را همراه با حجم (Lot)، اهرم و درصد سود ارسال می‌کند:',
+        '• <b>سیگنال‌های دقیق تایم‌فریم 15M با تایید روند 1H و 5M</b> (طلا، جفت‌ارزهای اصلی فارکس و کریپتو)',
+        '• <b>اعلام لحظه‌ای تاچ شدن TP1 (ریسک‌فری)</b>، TP2 و <b>حد ضرر (SL)</b> با درصد سود/ضرر و لات',
         '',
         `📊 جفت‌ارزهای تحت پایش ۲۴/۷: <code>${escapeHtml(this.settings.scanPairs.join(', '))}</code>`,
+        `⚡ اهرم: <b>1:${this.settings.leverage}</b> | 💰 بالانس مبنا: <b>$${this.settings.accountBalance}</b> | ⚖️ ریسک: <b>${this.settings.riskPercentagePerTrade}%</b>`,
         `🛡️ حداقل انطباق فیلتر: <b>${this.settings.minConfluence}%</b>`,
         `🆔 شناسه Chat ID شما: <code>${escapeHtml(chatId)}</code> (خودکار ثبت شد ✅)`,
       ].join('\n');
@@ -517,11 +581,43 @@ class Telegram247Service {
       return;
     }
 
-    if (cmd === '/whales') {
+    if (cmd === '/wallets' || cmd === '/whales') {
+      await this.replyWithWalletClusters(chatId);
+      return;
+    }
+
+    if (cmd === '/wallets_on') {
+      if (isValidChatId(chatId)) this.subscribers.add(chatId);
+      this.settings.autoWalletClusterBroadcast = true;
+      this.saveState();
       await this.sendMessage(
         chatId,
-        '📡 رادار نهنگ‌ها در ربات غیرفعال شده است و این ربات صرفاً برای ارسال سیگنال‌های ۲۴ ساعته طلا، فارکس و کریپتو فعال است.',
-        this.buildQuickMenuKeyboard()
+        `🐋 سیگنال اجماع کیف پول‌های برتر با شرط <b>حداقل ${this.settings.minWalletClusterCount} کیف پول هم‌جهت</b> <b>روشن</b> شد ✅`
+      );
+      return;
+    }
+
+    if (cmd === '/wallets_off') {
+      this.settings.autoWalletClusterBroadcast = false;
+      this.saveState();
+      await this.sendMessage(chatId, '⏸️ ارسال خودکار سیگنال اجماع کیف پول‌ها خاموش شد (برای روشن شدن: /wallets_on).');
+      return;
+    }
+
+    if (cmd === '/minwallets') {
+      const cnt = Number((parts[1] || '').replace(/[^\d]/g, ''));
+      if (!Number.isFinite(cnt) || cnt < 2 || cnt > 10) {
+        await this.sendMessage(
+          chatId,
+          `👥 حداقل تعداد کیف پول فعلی: <b>${this.settings.minWalletClusterCount} کیف پول</b>\nبرای تغییر مثال بفرستید: <code>/minwallets 3</code> یا <code>/minwallets 4</code>`
+        );
+        return;
+      }
+      this.settings.minWalletClusterCount = Math.round(cnt);
+      this.saveState();
+      await this.sendMessage(
+        chatId,
+        `✅ شرط حداقل کیف پول هم‌جهت روی <b>${this.settings.minWalletClusterCount} کیف پول واقعی برتر</b> تنظیم شد.`
       );
       return;
     }
@@ -537,6 +633,46 @@ class Telegram247Service {
       return;
     }
 
+    if (cmd === '/leverage') {
+      const levVal = Number((parts[1] || '').replace(/[^\d.]/g, ''));
+      if (!Number.isFinite(levVal) || levVal < 1 || levVal > 2000) {
+        await this.sendMessage(
+          chatId,
+          `⚡ اهرم فعلی: <b>1:${this.settings.leverage}</b>\nبرای تغییر مثال بفرستید: <code>/leverage 500</code> یا <code>/leverage 100</code>`
+        );
+        return;
+      }
+      this.settings.leverage = Math.round(levVal);
+      this.saveState();
+      await this.sendMessage(
+        chatId,
+        `✅ اهرم معاملاتی ربات روی <b>1:${this.settings.leverage} (${this.settings.leverage}x)</b> تنظیم شد. از این پس درصد سود و مارجین سیگنال‌ها بر همین اساس محاسبه می‌شود.`
+      );
+      return;
+    }
+
+    if (cmd === '/risk') {
+      const balVal = Number(parts[1] || '');
+      const riskVal = Number(parts[2] || '');
+      if (!Number.isFinite(balVal) || balVal < 10) {
+        await this.sendMessage(
+          chatId,
+          `💰 بالانس مبنای فعلی: <b>$${this.settings.accountBalance}</b> | ریسک هر معامله: <b>${this.settings.riskPercentagePerTrade}%</b>\nبرای تغییر مثال بفرستید: <code>/risk 1000 1</code>`
+        );
+        return;
+      }
+      this.settings.accountBalance = Number(balVal.toFixed(2));
+      if (Number.isFinite(riskVal) && riskVal >= 0.1 && riskVal <= 10) {
+        this.settings.riskPercentagePerTrade = Number(riskVal.toFixed(2));
+      }
+      this.saveState();
+      await this.sendMessage(
+        chatId,
+        `✅ تنظیمات سرمایه ربات ذخیره شد:\n• بالانس مبنا: <b>$${this.settings.accountBalance}</b>\n• ریسک هر ترید: <b>${this.settings.riskPercentagePerTrade}%</b>\n• اهرم: <b>1:${this.settings.leverage}</b>`
+      );
+      return;
+    }
+
     if (cmd === '/chatid' || cmd === '/id') {
       await this.sendMessage(
         chatId,
@@ -548,7 +684,7 @@ class Telegram247Service {
     // Fallback quick help
     await this.sendMessage(
       chatId,
-      '🤖 از دکمه‌های زیر یا دستورات <code>/signal XAUUSD</code>، <code>/signal USDJPY</code> و <code>/status</code> استفاده کنید:',
+      '🤖 از دکمه‌های زیر یا دستورات <code>/signal XAUUSD</code>، <code>/wallets</code>، <code>/minwallets 3</code>، <code>/leverage 500</code>، <code>/risk 1000 1</code> و <code>/status</code> استفاده کنید:',
       this.buildQuickMenuKeyboard()
     );
   }
@@ -568,11 +704,19 @@ class Telegram247Service {
       const signal = generate1MinuteSignal(
         candles,
         symbol,
-        DEFAULT_RISK_SETTINGS,
+        this.getEffectiveRiskSettings(),
         this.deps.getNews(),
         '15m',
         { candles15m: candles, candles1h: klines1h.candles }
       );
+      const isActionable =
+        signal.type === 'STRONG_BUY' ||
+        signal.type === 'BUY' ||
+        signal.type === 'STRONG_SELL' ||
+        signal.type === 'SELL';
+      if (isActionable) {
+        this.trackSignal(signal);
+      }
       const html = this.formatSignalMessage(signal, latestPrice, true);
       await this.sendMessage(chatId, html, this.buildQuickMenuKeyboard());
       this.pushLog({
@@ -594,9 +738,11 @@ class Telegram247Service {
     const lines = [
       '🛡️ <b>وضعیت سیستم اسکنر سیگنال ۲۴ ساعته</b>',
       '',
-      `• وضعیت موتور: 🟢 <b>آنلاین ۲۴/۷ (فقط سیگنال)</b> (کارکرد: ${uptimeMins} دقیقه)`,
+      `• وضعیت موتور: 🟢 <b>آنلاین ۲۴/۷</b> (کارکرد: ${uptimeMins} دقیقه)`,
       `• ارسال خودکار سیگنال: ${this.settings.autoSignalBroadcast ? '✅ فعال' : '⏸️ متوقف'}`,
-      `• رصد تاچ TP/SL: ${this.settings.autoOutcomeUpdates ? '✅ فعال' : '⏸️ متوقف'}`,
+      `• سیگنال اجماع کیف پول‌ها (≥${this.settings.minWalletClusterCount} کیف پول): ${this.settings.autoWalletClusterBroadcast ? '✅ فعال' : '⏸️ متوقف'} ${this.settings.walletRequireTrendAlign ? '(+ تاییدیه روند 15M/5M)' : '(بدون فیلتر چارت)'}`,
+      `• رصد تاچ TP1/TP2 و حد ضرر (SL): ${this.settings.autoOutcomeUpdates ? '✅ فعال' : '⏸️ متوقف'}`,
+      `• اهرم / بالانس / ریسک: <b>1:${this.settings.leverage}</b> | <b>$${this.settings.accountBalance}</b> | <b>${this.settings.riskPercentagePerTrade}%</b>`,
       `• حداقل ضریب انطباق: <b>${this.settings.minConfluence}%</b>`,
       `• جفت‌ارزها: <code>${escapeHtml(this.settings.scanPairs.join(', '))}</code>`,
       `• سیگنال‌های باز در حال رصد: <b>${activeTracked.length}</b>`,
@@ -607,12 +753,56 @@ class Telegram247Service {
       lines.push('<b>سیگنال‌های فعال فعلی:</b>');
       activeTracked.forEach(t => {
         lines.push(
-          `• <b>${escapeHtml(t.symbol)}</b> (${t.direction}) | ورود: <code>${formatSymbolDisplayPrice(t.symbol, t.entryPrice)}</code> | وضعیت: ${t.tp1Hit ? 'TP1 تاچ ✅ (ریسک‌فری)' : 'در جریان'}`
+          `• <b>${escapeHtml(t.symbol)}</b> (${t.direction}) | حجم: <code>${escapeHtml(t.formattedVolume || `${t.lotSize} Lot`)}</code> (1:${t.leverage || this.settings.leverage}) | ورود: <code>${formatSymbolDisplayPrice(t.symbol, t.entryPrice)}</code> | وضعیت: ${t.tp1Hit ? 'TP1 تاچ ✅ (ریسک‌فری)' : 'در جریان'}`
         );
       });
     }
 
     await this.sendMessage(chatId, lines.join('\n'), this.buildQuickMenuKeyboard());
+  }
+
+  private async replyWithWalletClusters(chatId: string) {
+    try {
+      const scan = await walletClusterScanner.scanClusters(false);
+      const minWallets = this.settings.minWalletClusterCount;
+      const qualified = scan.clusters.filter(c => this.isWalletClusterQualified(c, minWallets));
+
+      const lines = [
+        '🐋 <b>اسکن زنده کیف پول‌های برتر آنچین (Hyperliquid Smart Money)</b>',
+        `• کیف پول‌های سودده بررسی‌شده: <b>${scan.scannedWalletsCount} کیف پول واقعی</b>`,
+        `• شرط فعال برای صدور سیگنال: حداقل <b>${minWallets} کیف پول هم‌جهت</b> + اکثریت خالص ≥۶۲٪${this.settings.walletRequireTrendAlign ? ' + تاییدیه روند چارت' : ''}`,
+        '',
+      ];
+
+      if (qualified.length === 0) {
+        lines.push(`⏳ هم‌اکنون هیچ نمادی به حد نصاب <b>${minWallets} کیف پول هم‌جهت</b> با اکثریت خالص نرسیده است.`);
+      } else {
+        lines.push(`<b>✅ نمادهای واجد شرط (${qualified.length}):</b>`);
+        for (const c of qualified.slice(0, 6)) {
+          const emoji = c.dominantSide === 'LONG' ? '🟢' : '🔴';
+          const dirFa = c.dominantSide === 'LONG' ? 'خرید (LONG)' : 'فروش (SHORT)';
+          const usdM = (c.dominantTotalUsd / 1_000_000).toFixed(2);
+          lines.push(
+            `${emoji} <b>${escapeHtml(c.symbol)}</b> — <b>${dirFa}</b> | <b>${c.dominantCount} کیف پول</b> (مخالف: ${c.opposingCount}) | حجم: <code>$${usdM}M</code> | اجماع: <b>${c.dominancePct}%</b>`
+          );
+        }
+      }
+
+      const subThreshold = scan.clusters.filter(c => !this.isWalletClusterQualified(c, minWallets)).slice(0, 4);
+      if (subThreshold.length > 0) {
+        lines.push('');
+        lines.push('<i>سایر نمادها (زیر حد نصاب یا بدون اکثریت خالص):</i>');
+        for (const c of subThreshold) {
+          lines.push(
+            `• ${escapeHtml(c.symbol)}: ${c.longWalletCount} خرید / ${c.shortWalletCount} فروش`
+          );
+        }
+      }
+
+      await this.sendMessage(chatId, lines.join('\n'), this.buildQuickMenuKeyboard());
+    } catch {
+      await this.sendMessage(chatId, '❌ خطا در دریافت اطلاعات لحظه‌ای کیف پول‌ها از Hyperliquid. چند لحظه دیگر تلاش کنید.');
+    }
   }
 
   private formatSignalMessage(signal: ScalpSignal, livePrice?: number, isManualQuery = false): string {
@@ -646,16 +836,27 @@ class Telegram247Service {
     const sym = signal.pair;
     const mtfBadge = signal.multiTimeframeStatus.aligned ? 'هم‌راستا ✅' : 'احتیاط ⚠️';
     const passedCount = signal.confluenceFactors.filter(f => f.passed).length;
+    const metrics = calculatePositionMetrics({
+      pair: sym,
+      entryPrice: signal.entryPrice,
+      stopLoss: signal.stopLoss,
+      tp1: signal.tp1,
+      tp2: signal.tp2,
+      accountBalance: this.settings.accountBalance,
+      riskPercentagePerTrade: this.settings.riskPercentagePerTrade,
+      leverage: this.settings.leverage,
+    });
 
     return [
       `${headerEmoji} <b>${escapeHtml(sym)} — ${escapeHtml(dirLabel)}</b>`,
       `${isManualQuery ? '🔎 گزارش لحظه‌ای درخواستی' : '⚡ سیگنال اسنایپر ۲۴ ساعته تاییدشده'} | تایم‌فریم <code>${escapeHtml(signal.timeframe.toUpperCase())}</code>`,
       '',
       `🎯 <b>نقطه ورود:</b> <code>${formatSymbolDisplayPrice(sym, signal.entryPrice)}</code>`,
-      `🛑 <b>حد ضرر (SL):</b> <code>${formatSymbolDisplayPrice(sym, signal.stopLoss)}</code>`,
-      `💰 <b>تارگت ۱ (TP1):</b> <code>${formatSymbolDisplayPrice(sym, signal.tp1)}</code>`,
-      `🏆 <b>تارگت ۲ (TP2):</b> <code>${formatSymbolDisplayPrice(sym, signal.tp2)}</code>`,
+      `🛑 <b>حد ضرر (SL):</b> <code>${formatSymbolDisplayPrice(sym, signal.stopLoss)}</code> (ریسک: <code>-${metrics.slAccountLossPct}%</code> بالانس | <code>-${metrics.slPriceMovePct}%</code> قیمت)`,
+      `💰 <b>تارگت ۱ (TP1):</b> <code>${formatSymbolDisplayPrice(sym, signal.tp1)}</code> (سود: <code>+${metrics.tp1AccountProfitPct}%</code> بالانس | با اهرم: <code>+${metrics.tp1MarginRoiPct}%</code>)`,
+      `🏆 <b>تارگت ۲ (TP2):</b> <code>${formatSymbolDisplayPrice(sym, signal.tp2)}</code> (سود: <code>+${metrics.tp2AccountProfitPct}%</code> بالانس | با اهرم: <code>+${metrics.tp2MarginRoiPct}%</code>)`,
       '',
+      `⚖️ <b>حجم معامله (Lot):</b> <code>${escapeHtml(metrics.formattedVolume)}</code> | ⚡ <b>اهرم:</b> <code>1:${metrics.leverage}</code> (مارجین: <code>$${metrics.requiredMarginUsd}</code>)`,
       `📊 <b>انطباق:</b> <b>${signal.confluenceScore}%</b> (${passedCount}/${signal.confluenceFactors.length} فاکتور) | <b>R:R 1:${signal.riskRewardRatio}</b>`,
       `🧭 <b>روند تایم‌بالاتر:</b> 5M: <code>${escapeHtml(signal.multiTimeframeStatus.tf5m)}</code> | 15M: <code>${escapeHtml(signal.multiTimeframeStatus.tf15m)}</code> (${mtfBadge})`,
       '',
@@ -717,7 +918,7 @@ class Telegram247Service {
   }
 
   private hasActiveSignalOnSymbol(symbol: string): TrackedTelegramSignal | undefined {
-    const maxAgeMs = 6 * 60 * 60 * 1000;
+    const maxAgeMs = 12 * 60 * 60 * 1000;
     const now = Date.now();
     return this.trackedSignals.find(
       t =>
@@ -732,6 +933,17 @@ class Telegram247Service {
     // Never duplicate or open an opposite trade while a signal on this symbol is already active
     if (this.hasActiveSignalOnSymbol(signal.pair)) return;
 
+    const metrics = calculatePositionMetrics({
+      pair: signal.pair,
+      entryPrice: signal.entryPrice,
+      stopLoss: signal.stopLoss,
+      tp1: signal.tp1,
+      tp2: signal.tp2,
+      accountBalance: this.settings.accountBalance,
+      riskPercentagePerTrade: this.settings.riskPercentagePerTrade,
+      leverage: this.settings.leverage,
+    });
+
     const tracked: TrackedTelegramSignal = {
       id: signal.id,
       symbol: signal.pair,
@@ -743,6 +955,11 @@ class Telegram247Service {
       tp2: signal.tp2,
       confluenceScore: signal.confluenceScore,
       riskRewardRatio: signal.riskRewardRatio,
+      lotSize: metrics.lotSize,
+      formattedVolume: metrics.formattedVolume,
+      leverage: metrics.leverage,
+      positionSizeUsd: metrics.positionSizeUsd,
+      accountBalance: this.settings.accountBalance,
       openedAt: Date.now(),
       tp1Hit: false,
       status: 'ACTIVE',
@@ -752,6 +969,7 @@ class Telegram247Service {
     if (this.trackedSignals.length > 20) {
       this.trackedSignals = this.trackedSignals.slice(0, 20);
     }
+    this.saveState();
   }
 
   public async runScheduledMarketScan(): Promise<void> {
@@ -785,10 +1003,11 @@ class Telegram247Service {
         ]);
         if (!candles || candles.length < 40) continue;
 
+        const riskCfg = this.getEffectiveRiskSettings();
         const signal = generate1MinuteSignal(
           candles,
           symbol,
-          DEFAULT_RISK_SETTINGS,
+          riskCfg,
           news,
           '15m',
           { candles15m: candles, candles1h: klines1h.candles }
@@ -817,7 +1036,7 @@ class Telegram247Service {
             const sig5m = generate1MinuteSignal(
               klines5m.candles,
               symbol,
-              DEFAULT_RISK_SETTINGS,
+              riskCfg,
               news,
               '5m',
               { candles15m: candles, candles1h: klines1h.candles }
@@ -856,6 +1075,41 @@ class Telegram247Service {
     }
   }
 
+  private buildOutcomeStats(item: TrackedTelegramSignal, exitPrice: number) {
+    const isLong = item.direction === 'LONG';
+    const entry = Math.max(1e-9, item.entryPrice);
+    const leverage = item.leverage || this.settings.leverage;
+    const balance = Math.max(10, item.accountBalance || this.settings.accountBalance);
+    const fallbackMetrics = calculatePositionMetrics({
+      pair: item.symbol,
+      entryPrice: item.entryPrice,
+      stopLoss: item.stopLoss,
+      tp1: item.tp1,
+      tp2: item.tp2,
+      accountBalance: balance,
+      riskPercentagePerTrade: this.settings.riskPercentagePerTrade,
+      leverage,
+    });
+    const positionSizeUsd = item.positionSizeUsd || fallbackMetrics.positionSizeUsd;
+    const formattedVolume = item.formattedVolume || fallbackMetrics.formattedVolume;
+
+    const rawMoveFrac = isLong ? (exitPrice - entry) / entry : (entry - exitPrice) / entry;
+    const priceMovePct = Number((rawMoveFrac * 100).toFixed(2));
+    const pnlUsd = Number((positionSizeUsd * rawMoveFrac).toFixed(2));
+    const accountPnlPct = Number(((pnlUsd / balance) * 100).toFixed(2));
+    const marginRoiPct = Number((rawMoveFrac * 100 * leverage).toFixed(1));
+
+    const sign = (n: number) => (n > 0 ? `+${n}` : `${n}`);
+    return {
+      formattedVolume,
+      leverage,
+      pnlUsdText: `${pnlUsd >= 0 ? '+' : '-'}$${Math.abs(pnlUsd).toFixed(2)}`,
+      accountPnlText: `${sign(accountPnlPct)}%`,
+      marginRoiText: `${sign(marginRoiPct)}%`,
+      priceMoveText: `${sign(priceMovePct)}%`,
+    };
+  }
+
   private async checkTrackedOutcomes(): Promise<void> {
     if (!this.deps || !this.settings.autoOutcomeUpdates) return;
     const activeItems = this.trackedSignals.filter(t => t.status === 'ACTIVE' || t.status === 'TP1_HIT');
@@ -868,6 +1122,14 @@ class Telegram247Service {
       return;
     }
 
+    // Fallback mid prices from Hyperliquid if any tracked wallet-cluster coin isn't in core priceMap
+    const missingPrices = activeItems.some(t => !Number.isFinite(prices[t.symbol]) || prices[t.symbol] <= 0);
+    if (missingPrices) {
+      const hlMids = await walletClusterScanner.fetchAllMids().catch(() => ({}));
+      prices = { ...hlMids, ...prices };
+    }
+
+    let stateChanged = false;
     for (const item of activeItems) {
       const livePrice = prices[item.symbol];
       if (!Number.isFinite(livePrice) || livePrice <= 0) continue;
@@ -879,18 +1141,22 @@ class Telegram247Service {
       // 1. Check TP2 full target first
       if ((isLong && livePrice >= item.tp2) || (!isLong && livePrice <= item.tp2)) {
         item.status = 'TP2_HIT';
+        stateChanged = true;
+        const stats = this.buildOutcomeStats(item, item.tp2);
         const msg = [
-          `🏆 <b>تارگت نهایی (TP2) تاچ شد — ${escapeHtml(sym)}</b>`,
+          `🏆 <b>تارگت نهایی (TP2) زده شد — ${escapeHtml(sym)}</b>`,
           '',
           `• جهت: <b>${item.direction}</b> | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
           `• قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, livePrice)}</code> (TP2: <code>${formatSymbolDisplayPrice(sym, item.tp2)}</code>)`,
+          `• ⚖️ حجم (Lot): <code>${escapeHtml(stats.formattedVolume)}</code> | ⚡ اهرم: <code>1:${stats.leverage}</code>`,
+          `• 📈 <b>درصد سود:</b> <b>${stats.accountPnlText} بالانس</b> (<code>${stats.pnlUsdText}</code> | با اهرم روی مارجین: <b>${stats.marginRoiText}</b> | حرکت قیمت: <code>${stats.priceMoveText}</code>)`,
           `• مدت معامله: ${elapsedFa} | وضعیت: <b>بسته با سود کامل ✅</b>`,
         ].join('\n');
         const delivered = await this.broadcastHtml(msg);
         this.pushLog({
           kind: 'OUTCOME',
           symbol: sym,
-          summaryFa: `تارگت ۲ روی ${sym} تاچ شد.`,
+          summaryFa: `تارگت ۲ ${sym} زده شد (${stats.accountPnlText} | ${stats.formattedVolume}).`,
           deliveredCount: delivered,
           status: delivered > 0 ? 'SENT' : 'SKIPPED',
         });
@@ -901,18 +1167,22 @@ class Telegram247Service {
       if (!item.tp1Hit && ((isLong && livePrice >= item.tp1) || (!isLong && livePrice <= item.tp1))) {
         item.tp1Hit = true;
         item.status = 'TP1_HIT';
+        stateChanged = true;
+        const stats = this.buildOutcomeStats(item, item.tp1);
         const msg = [
-          `🎯 <b>تارگت اول (TP1) تاچ شد — ${escapeHtml(sym)}</b>`,
+          `🎯 <b>تارگت اول (TP1) زده شد — ${escapeHtml(sym)}</b>`,
           '',
           `• جهت: <b>${item.direction}</b> | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
-          `• قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, livePrice)}</code>`,
+          `• قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, livePrice)}</code> (TP1: <code>${formatSymbolDisplayPrice(sym, item.tp1)}</code>)`,
+          `• ⚖️ حجم (Lot): <code>${escapeHtml(stats.formattedVolume)}</code> | ⚡ اهرم: <code>1:${stats.leverage}</code>`,
+          `• 📈 <b>درصد سود تا اینجا:</b> <b>${stats.accountPnlText} بالانس</b> (<code>${stats.pnlUsdText}</code> | با اهرم روی مارجین: <b>${stats.marginRoiText}</b> | حرکت قیمت: <code>${stats.priceMoveText}</code>)`,
           '🛡️ <b>پیشنهاد اسنایپر:</b> بخشی از سود را ذخیره کنید و استاپ‌لاس را روی نقطه ورود (ریسک‌فری) قرار دهید.',
         ].join('\n');
         const delivered = await this.broadcastHtml(msg);
         this.pushLog({
           kind: 'OUTCOME',
           symbol: sym,
-          summaryFa: `تارگت ۱ روی ${sym} تاچ شد (پیشنهاد ریسک‌فری).`,
+          summaryFa: `تارگت ۱ ${sym} زده شد (${stats.accountPnlText} | ${stats.formattedVolume}).`,
           deliveredCount: delivered,
           status: delivered > 0 ? 'SENT' : 'SKIPPED',
         });
@@ -923,44 +1193,241 @@ class Telegram247Service {
       if (item.tp1Hit) {
         if ((isLong && livePrice <= item.entryPrice) || (!isLong && livePrice >= item.entryPrice)) {
           item.status = 'BREAKEVEN_EXIT';
-          const msg = `🔒 <b>خروج بدون ضرر (ریسک‌فری) روی ${escapeHtml(sym)}</b> — قیمت پس از تاچ TP1 به نقطه ورود برگشت.`;
+          stateChanged = true;
+          const lev = item.leverage || this.settings.leverage;
+          const vol = item.formattedVolume || `${item.lotSize || 0.01} Lot`;
+          const msg = [
+            `🔒 <b>خروج بدون ضرر (ریسک‌فری) — ${escapeHtml(sym)}</b>`,
+            `• جهت: <b>${item.direction}</b> | ورود و خروج: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
+            `• ⚖️ حجم (Lot): <code>${escapeHtml(vol)}</code> | ⚡ اهرم: <code>1:${lev}</code>`,
+            `• 📊 نتیجه نهایی: <b>۰.۰۰٪</b> (قیمت پس از تاچ TP1 به نقطه ورود برگشت و معامله بدون ضرر بسته شد).`,
+          ].join('\n');
           const delivered = await this.broadcastHtml(msg);
           this.pushLog({
             kind: 'OUTCOME',
             symbol: sym,
-            summaryFa: `خروج ریسک‌فری روی ${sym} پس از TP1.`,
+            summaryFa: `خروج ریسک‌فری ${sym} پس از TP1 (0% | ${vol}).`,
             deliveredCount: delivered,
             status: delivered > 0 ? 'SENT' : 'SKIPPED',
           });
         }
       } else if ((isLong && livePrice <= item.stopLoss) || (!isLong && livePrice >= item.stopLoss)) {
         item.status = 'SL_HIT';
+        stateChanged = true;
         // Engage anti-revenge / anti-flip cooldown lock on this symbol after SL
         this.postSlLocks.set(sym, {
           timestamp: Date.now(),
           failedDirection: item.direction,
         });
+        const stats = this.buildOutcomeStats(item, item.stopLoss);
         const msg = [
-          `🛑 <b>حد ضرر (SL) فعال شد — ${escapeHtml(sym)}</b>`,
-          `• جهت: ${item.direction} | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code> | خروج: <code>${formatSymbolDisplayPrice(sym, livePrice)}</code>`,
-          `• مدت: ${elapsedFa}`,
-          '🛡️ <i>قفل ضدضرر و جلوگیری از معکوس‌گیری فوری روی این نماد فعال شد (۲۵ دقیقه استراحت اجباری).</i>',
+          `🛑 <b>حد ضرر (SL) زده شد — ${escapeHtml(sym)}</b>`,
+          '',
+          `• جهت: <b>${item.direction}</b> | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
+          `• حد ضرر: <code>${formatSymbolDisplayPrice(sym, item.stopLoss)}</code> | قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, livePrice)}</code>`,
+          `• ⚖️ حجم (Lot): <code>${escapeHtml(stats.formattedVolume)}</code> | ⚡ اهرم: <code>1:${stats.leverage}</code>`,
+          `• 📉 <b>درصد ضرر:</b> <b>${stats.accountPnlText} بالانس</b> (<code>${stats.pnlUsdText}</code> | با اهرم روی مارجین: <b>${stats.marginRoiText}</b> | حرکت قیمت: <code>${stats.priceMoveText}</code>)`,
+          `• مدت معامله: ${elapsedFa}`,
+          '🛡️ <i>معامله با حد ضرر بسته شد و قفل ضدضرر و جلوگیری از معکوس‌گیری فوری روی این نماد فعال گردید.</i>',
         ].join('\n');
         const delivered = await this.broadcastHtml(msg);
         this.pushLog({
           kind: 'OUTCOME',
           symbol: sym,
-          summaryFa: `حد ضرر ${sym} فعال شد (قفل ضدضرر روشن شد).`,
+          summaryFa: `حد ضرر ${sym} زده شد (${stats.accountPnlText} | ${stats.formattedVolume}).`,
           deliveredCount: delivered,
           status: delivered > 0 ? 'SENT' : 'SKIPPED',
         });
       }
     }
+
+    if (stateChanged) {
+      this.saveState();
+    }
   }
 
-  private async scanAndBroadcastWhales(): Promise<void> {
-    // Whale radar disabled in Telegram bot — signals only
-    return;
+  private isWalletClusterQualified(cluster: WalletClusterSnapshot, minWallets: number): boolean {
+    if (cluster.dominantCount < minWallets) return false;
+    if (cluster.dominantTotalUsd < 50_000) return false;
+    if (cluster.dominancePct < 62) return false;
+    // Strict net consensus: dominant wallet count must exceed opposing count by >= 1.5x and at least +2 wallets
+    if (cluster.dominantCount < Math.max(cluster.opposingCount * 1.5, cluster.opposingCount + 2)) {
+      return false;
+    }
+    return true;
+  }
+
+  private async scanAndBroadcastWalletClusters(): Promise<void> {
+    if (!this.deps || !this.settings.autoWalletClusterBroadcast) return;
+
+    try {
+      const scan = await walletClusterScanner.scanClusters(true);
+      const minWallets = this.settings.minWalletClusterCount;
+      const now = Date.now();
+
+      for (const cluster of scan.clusters) {
+        if (!this.isWalletClusterQualified(cluster, minWallets)) continue;
+
+        const symbol = cluster.symbol;
+        const direction = cluster.dominantSide;
+
+        // Skip if trade already open/tracked or locked after Stop-Loss
+        if (this.hasActiveSignalOnSymbol(symbol)) continue;
+        const postSl = this.postSlLocks.get(symbol);
+        if (postSl && now - postSl.timestamp < 45 * 60 * 1000) continue;
+
+        const cdKey = `${symbol}:${direction}`;
+        const lastAlertAt = this.walletClusterCooldowns.get(cdKey) || 0;
+        if (now - lastAlertAt < 90 * 60 * 1000) continue;
+
+        // Fetch REAL 15m + 5m exchange candles (reject synthetic fallback charts)
+        const [k15, k5] = await Promise.all([
+          this.deps.fetchKlines(symbol, '15m', 100).catch(() => null),
+          this.deps.fetchKlines(symbol, '5m', 60).catch(() => null),
+        ]);
+        if (!k15 || !k15.candles || k15.candles.length < 30 || k15.source === 'synthetic_live') {
+          continue;
+        }
+
+        const ind15 = computeAllIndicators(k15.candles);
+        const ind5 = k5 && k5.candles && k5.candles.length >= 25 && k5.source !== 'synthetic_live'
+          ? computeAllIndicators(k5.candles)
+          : ind15;
+
+        const currentPrice = k15.latestPrice || k15.candles[k15.candles.length - 1].close;
+        if (!Number.isFinite(currentPrice) || currentPrice <= 0) continue;
+
+        const trend15 = ind15.ema9 > ind15.ema21 ? 'BULLISH' : 'BEARISH';
+        const trend5 = ind5.ema9 > ind5.ema21 ? 'BULLISH' : 'BEARISH';
+        const expectedTrend = direction === 'LONG' ? 'BULLISH' : 'BEARISH';
+
+        // Anti-chase & trend alignment guard
+        const entryDeviationPct = cluster.avgEntryPx > 0
+          ? ((currentPrice - cluster.avgEntryPx) / cluster.avgEntryPx) * 100
+          : 0;
+        const chasedTooFar = direction === 'LONG' ? entryDeviationPct > 4.5 : entryDeviationPct < -4.5;
+
+        if (this.settings.walletRequireTrendAlign) {
+          if (chasedTooFar) continue;
+          if (direction === 'LONG') {
+            if (ind15.rsi > 74 || trend15 === 'BEARISH' && trend5 === 'BEARISH') continue;
+            if (trend15 !== expectedTrend && trend5 !== expectedTrend) continue;
+          } else {
+            if (ind15.rsi < 26 || trend15 === 'BULLISH' && trend5 === 'BULLISH') continue;
+            if (trend15 !== expectedTrend && trend5 !== expectedTrend) continue;
+          }
+        }
+
+        // Compute precision ATR-based Entry, SL, TP1 (1.2R), TP2 (2.05R)
+        const atr = Math.max(ind15.atr || currentPrice * 0.003, currentPrice * 0.0025);
+        const slDist = Math.min(currentPrice * 0.025, Math.max(atr * 1.75, currentPrice * 0.004));
+        const decimals = symbol === 'XAUUSD' ? 2 : currentPrice < 5 ? 4 : 2;
+        const roundP = (v: number) => Number(v.toFixed(decimals));
+
+        const entryPrice = roundP(currentPrice);
+        const stopLoss = roundP(direction === 'LONG' ? entryPrice - slDist : entryPrice + slDist);
+        const tp1 = roundP(direction === 'LONG' ? entryPrice + slDist * 1.2 : entryPrice - slDist * 1.2);
+        const tp2 = roundP(direction === 'LONG' ? entryPrice + slDist * 2.05 : entryPrice - slDist * 2.05);
+
+        const metrics = calculatePositionMetrics({
+          pair: symbol,
+          entryPrice,
+          stopLoss,
+          tp1,
+          tp2,
+          accountBalance: this.settings.accountBalance,
+          riskPercentagePerTrade: this.settings.riskPercentagePerTrade,
+          leverage: this.settings.leverage,
+        });
+
+        const confidenceScore = Math.min(
+          94,
+          Math.round(74 + Math.min(10, cluster.dominantCount - minWallets) * 2 + (cluster.dominancePct - 60) * 0.25)
+        );
+
+        // Register for automatic SL / TP1 / TP2 monitoring!
+        const syntheticWalletSignal: ScalpSignal = {
+          id: `wallet_cluster_${symbol}_${direction}_${now}`,
+          pair: symbol,
+          timeframe: '15m',
+          type: direction === 'LONG' ? 'BUY' : 'SELL',
+          timestamp: now,
+          currentPrice: entryPrice,
+          entryPrice,
+          entryRange: [entryPrice, entryPrice],
+          stopLoss,
+          tp1,
+          tp2,
+          tp3: tp2,
+          riskRewardRatio: 1.2,
+          confluenceScore: confidenceScore,
+          confluenceFactors: [],
+          multiTimeframeStatus: {
+            tf1m: trend5,
+            tf5m: trend5,
+            tf15m: trend15,
+            aligned: trend5 === expectedTrend && trend15 === expectedTrend,
+          },
+          newsFilterStatus: { safeToTrade: true, sentimentScore: 0 },
+          capitalRiskAdvice: {
+            recommendedPositionSize: metrics.lotSize,
+            maxLossUsd: metrics.riskAmountUsd,
+            suggestedLeverage: metrics.leverage,
+            liquidationBufferPercent: 5,
+            riskScore: 'LOW',
+          },
+          aiAnalysisPersian: '',
+          aiAnalysisEnglish: '',
+          status: 'ACTIVE',
+        };
+        this.trackSignal(syntheticWalletSignal);
+        this.walletClusterCooldowns.set(cdKey, now);
+
+        const headerEmoji = direction === 'LONG' ? '🐋🟢🚀' : '🐋🔴📉';
+        const dirFa = direction === 'LONG' ? 'اجماع خرید (LONG)' : 'اجماع فروش (SHORT)';
+        const usdFormatted = cluster.dominantTotalUsd >= 1_000_000
+          ? `$${(cluster.dominantTotalUsd / 1_000_000).toFixed(2)}M`
+          : `$${Math.round(cluster.dominantTotalUsd / 1000)}K`;
+
+        const walletLinks = cluster.sampleWallets
+          .slice(0, 3)
+          .map(
+            w =>
+              `• <a href="${escapeHtml(w.explorerUrl)}">${escapeHtml(w.shortAddress)}</a> — <code>$${Math.round(w.positionValueUsd / 1000)}K</code> (اهرم ${w.leverage}x | سود هفته: +${w.weekRoiPct}%)`
+          )
+          .join('\n');
+
+        const html = [
+          `${headerEmoji} <b>سیگنال اجماع کیف پول‌های برتر — ${escapeHtml(symbol)} (${dirFa})</b>`,
+          `🔎 تاییدشده از بین <b>${scan.scannedWalletsCount} کیف پول سودده Hyperliquid</b> + تاییدیه چارت 5M/15M`,
+          '',
+          `👥 <b>تعداد کیف پول هم‌جهت:</b> <b>${cluster.dominantCount} کیف پول ${direction === 'LONG' ? 'خریدار' : 'فروشنده'}</b> (مخالف: ${cluster.opposingCount}) | اجماع سرمایه: <b>${cluster.dominancePct}%</b>`,
+          `💵 <b>حجم کل پوزیشن کیف پول‌ها:</b> <code>${usdFormatted}</code> | میانگین ورود نهنگ‌ها: <code>${formatSymbolDisplayPrice(symbol, cluster.avgEntryPx || entryPrice)}</code>`,
+          '',
+          `🎯 <b>نقطه ورود پیشنهادی:</b> <code>${formatSymbolDisplayPrice(symbol, entryPrice)}</code>`,
+          `🛑 <b>حد ضرر (SL):</b> <code>${formatSymbolDisplayPrice(symbol, stopLoss)}</code> (ریسک: <code>-${metrics.slAccountLossPct}%</code> بالانس | <code>-${metrics.slPriceMovePct}%</code> قیمت)`,
+          `💰 <b>تارگت ۱ (TP1):</b> <code>${formatSymbolDisplayPrice(symbol, tp1)}</code> (سود: <code>+${metrics.tp1AccountProfitPct}%</code> بالانس | با اهرم: <code>+${metrics.tp1MarginRoiPct}%</code>)`,
+          `🏆 <b>تارگت ۲ (TP2):</b> <code>${formatSymbolDisplayPrice(symbol, tp2)}</code> (سود: <code>+${metrics.tp2AccountProfitPct}%</code> بالانس | با اهرم: <code>+${metrics.tp2MarginRoiPct}%</code>)`,
+          '',
+          `⚖️ <b>حجم معامله (Lot):</b> <code>${escapeHtml(metrics.formattedVolume)}</code> | ⚡ <b>اهرم:</b> <code>1:${metrics.leverage}</code> (مارجین: <code>$${metrics.requiredMarginUsd}</code>)`,
+          `🧭 <b>روند چارت:</b> 5M: <code>${trend5}</code> | 15M: <code>${trend15}</code> | RSI: <code>${ind15.rsi.toFixed(1)}</code>`,
+          '',
+          `<b>نمونه کیف پول‌های فعال روی این پوزیشن:</b>`,
+          walletLinks,
+        ].join('\n');
+
+        const delivered = await this.broadcastHtml(html, this.buildQuickMenuKeyboard());
+        this.pushLog({
+          kind: 'WHALE',
+          symbol,
+          summaryFa: `سیگنال اجماع ${cluster.dominantCount} کیف پول برتر روی ${symbol} (${direction} | ${usdFormatted}).`,
+          deliveredCount: delivered,
+          status: delivered > 0 ? 'SENT' : 'SKIPPED',
+        });
+      }
+    } catch {
+      // Silent retry on next interval
+    }
   }
 
   public async broadcastManualSignal(input: {
@@ -1008,7 +1475,7 @@ class Telegram247Service {
       finalSignal = generate1MinuteSignal(
         candles,
         symbol,
-        DEFAULT_RISK_SETTINGS,
+        this.getEffectiveRiskSettings(),
         this.deps.getNews(),
         '15m',
         { candles15m: candles, candles1h: klines1h.candles }
@@ -1151,6 +1618,16 @@ class Telegram247Service {
     const stopLoss = roundP(isBuy ? entryPrice - riskStep : entryPrice + riskStep);
     const tp1 = roundP(isBuy ? entryPrice + riskStep * 1.4 : entryPrice - riskStep * 1.4);
     const tp2 = roundP(isBuy ? entryPrice + riskStep * 2.2 : entryPrice - riskStep * 2.2);
+    const testMetrics = calculatePositionMetrics({
+      pair: symbol,
+      entryPrice,
+      stopLoss,
+      tp1,
+      tp2,
+      accountBalance: this.settings.accountBalance,
+      riskPercentagePerTrade: this.settings.riskPercentagePerTrade,
+      leverage: this.settings.leverage,
+    });
 
     const html = [
       `🧪 <b>تست اتصال سیگنال ۲۴ ساعته — ${escapeHtml(symbol)}</b>`,
@@ -1158,9 +1635,10 @@ class Telegram247Service {
       '',
       `${isBuy ? '🟢' : '🔴'} <b>جهت تست:</b> ${isBuy ? 'STRONG BUY (تست خرید)' : 'STRONG SELL (تست فروش)'}`,
       `🎯 <b>قیمت زنده آزمایشی:</b> <code>${formatSymbolDisplayPrice(symbol, entryPrice)}</code>`,
-      `🛑 <b>حد ضرر نمونه (SL):</b> <code>${formatSymbolDisplayPrice(symbol, stopLoss)}</code>`,
-      `💰 <b>تارگت ۱ نمونه (TP1):</b> <code>${formatSymbolDisplayPrice(symbol, tp1)}</code>`,
-      `🏆 <b>تارگت ۲ نمونه (TP2):</b> <code>${formatSymbolDisplayPrice(symbol, tp2)}</code>`,
+      `🛑 <b>حد ضرر نمونه (SL):</b> <code>${formatSymbolDisplayPrice(symbol, stopLoss)}</code> (ریسک: <code>-${testMetrics.slAccountLossPct}%</code>)`,
+      `💰 <b>تارگت ۱ نمونه (TP1):</b> <code>${formatSymbolDisplayPrice(symbol, tp1)}</code> (سود: <code>+${testMetrics.tp1AccountProfitPct}%</code> | با اهرم: <code>+${testMetrics.tp1MarginRoiPct}%</code>)`,
+      `🏆 <b>تارگت ۲ نمونه (TP2):</b> <code>${formatSymbolDisplayPrice(symbol, tp2)}</code> (سود: <code>+${testMetrics.tp2AccountProfitPct}%</code> | با اهرم: <code>+${testMetrics.tp2MarginRoiPct}%</code>)`,
+      `⚖️ <b>حجم (Lot):</b> <code>${escapeHtml(testMetrics.formattedVolume)}</code> | ⚡ <b>اهرم:</b> <code>1:${testMetrics.leverage}</code>`,
       '',
       `📡 اسکنر ۲۴ ساعته سرور: <b>ONLINE</b> | مقصدهای فعال: <b>${targets.length}</b>`,
       '<i>⚠️ این پیام صرفاً جهت تست اتصال بات ارسال شده و سیگنال معاملاتی واقعی نیست.</i>',
@@ -1214,6 +1692,15 @@ class Telegram247Service {
       this.settings.autoOutcomeUpdates = patch.autoOutcomeUpdates;
     }
     this.settings.autoWhaleBroadcast = false;
+    if (typeof patch.autoWalletClusterBroadcast === 'boolean') {
+      this.settings.autoWalletClusterBroadcast = patch.autoWalletClusterBroadcast;
+    }
+    if (typeof patch.minWalletClusterCount === 'number' && Number.isFinite(patch.minWalletClusterCount)) {
+      this.settings.minWalletClusterCount = Math.min(10, Math.max(2, Math.round(patch.minWalletClusterCount)));
+    }
+    if (typeof patch.walletRequireTrendAlign === 'boolean') {
+      this.settings.walletRequireTrendAlign = patch.walletRequireTrendAlign;
+    }
     if (typeof patch.minConfluence === 'number' && Number.isFinite(patch.minConfluence)) {
       this.settings.minConfluence = Math.min(95, Math.max(65, Math.round(patch.minConfluence)));
     }
@@ -1230,10 +1717,20 @@ class Telegram247Service {
       }
     }
 
+    if (typeof patch.leverage === 'number' && Number.isFinite(patch.leverage)) {
+      this.settings.leverage = Math.min(2000, Math.max(1, Math.round(patch.leverage)));
+    }
+    if (typeof patch.accountBalance === 'number' && Number.isFinite(patch.accountBalance)) {
+      this.settings.accountBalance = Math.min(10000000, Math.max(10, Number(patch.accountBalance.toFixed(2))));
+    }
+    if (typeof patch.riskPercentagePerTrade === 'number' && Number.isFinite(patch.riskPercentagePerTrade)) {
+      this.settings.riskPercentagePerTrade = Math.min(10, Math.max(0.1, Number(patch.riskPercentagePerTrade.toFixed(2))));
+    }
+
     this.saveState();
     this.pushLog({
       kind: 'SYSTEM',
-      summaryFa: `تنظیمات اسکنر ۲۴/۷ تلگرام به‌روزرسانی شد (حداقل انطباق ${this.settings.minConfluence}٪).`,
+      summaryFa: `تنظیمات اسکنر ۲۴/۷ تلگرام به‌روزرسانی شد (انطباق ${this.settings.minConfluence}٪ | اهرم 1:${this.settings.leverage}).`,
       deliveredCount: 0,
       status: 'SENT',
     });
@@ -1243,6 +1740,7 @@ class Telegram247Service {
   public getPublicStatus() {
     const tokenConfigured = Boolean(this.getBotToken());
     const targets = this.getActiveTargets();
+    const cachedWalletScan = walletClusterScanner.getCachedScan();
     return {
       ok: true,
       serverScanner247: this.started,
@@ -1261,6 +1759,16 @@ class Telegram247Service {
         .filter(s => s.status === 'ACTIVE' || s.status === 'TP1_HIT')
         .slice(0, 8),
       recentTrackedSignals: this.trackedSignals.slice(0, 10),
+      walletClusters: cachedWalletScan
+        ? {
+            scannedWalletsCount: cachedWalletScan.scannedWalletsCount,
+            scannedAt: cachedWalletScan.scannedAt,
+            clusters: cachedWalletScan.clusters.slice(0, 10).map(c => ({
+              ...c,
+              qualified: this.isWalletClusterQualified(c, this.settings.minWalletClusterCount),
+            })),
+          }
+        : null,
       recentLogs: this.logs.slice(0, 15),
     };
   }

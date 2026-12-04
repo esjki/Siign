@@ -25,7 +25,7 @@ import { TopTradersLiveFeed } from './components/TopTradersLiveFeed';
 import { AutoTradingBotWidget } from './components/AutoTradingBotWidget';
 import { PoliticalDisclosuresPanel, PoliticalDisclosureItem } from './components/PoliticalDisclosuresPanel';
 import { MarketVolumeFlow } from './components/MarketVolumeFlow';
-import { generate1MinuteSignal, isForexSymbol, getPairPrecision } from './utils/signalEngine';
+import { generate1MinuteSignal, isForexSymbol, getPairPrecision, calculatePositionMetrics } from './utils/signalEngine';
 import { computeAllIndicators } from './utils/indicators';
 import { playSignalSound } from './utils/audioAlerts';
 import {
@@ -273,19 +273,18 @@ export default function App() {
     const takeProfit1 = activeSignal?.tp1 || (isBuy ? entryPrice + atrApprox * 2.0 : entryPrice - atrApprox * 2.0);
     const takeProfit2 = activeSignal?.tp2 || (isBuy ? entryPrice + atrApprox * 3.5 : entryPrice - atrApprox * 3.5);
 
-    const riskBudgetUsd = botConfig.balance * (botConfig.riskPercentPerTrade / 100);
-    const slDeltaPercent = Math.max(0.002, Math.abs(entryPrice - stopLoss) / entryPrice);
-    const positionSizeUsd = Math.min(botConfig.balance * botConfig.leverage, riskBudgetUsd / slDeltaPercent);
-    const marginUsd = Number((positionSizeUsd / botConfig.leverage).toFixed(2));
-
-    const isGold = selectedPair.symbol === 'XAUUSD' || selectedPair.symbol.includes('GOLD');
-    const isForex = isForexSymbol(selectedPair.symbol);
-    const rawUnits = positionSizeUsd / entryPrice;
-    const lotQuantity = isGold
-      ? Number((rawUnits / 100).toFixed(2))
-      : isForex
-        ? Number((rawUnits / 100000).toFixed(2))
-        : Number(rawUnits.toFixed(4));
+    const posMetrics = calculatePositionMetrics({
+      pair: selectedPair.symbol,
+      entryPrice,
+      stopLoss,
+      tp1: takeProfit1,
+      tp2: takeProfit2,
+      accountBalance: botConfig.balance,
+      riskPercentagePerTrade: botConfig.riskPercentPerTrade,
+      leverage: botConfig.leverage,
+    });
+    const marginUsd = Number(Math.max(1, posMetrics.requiredMarginUsd).toFixed(2));
+    const lotQuantity = posMetrics.lotSize;
 
     const newTrade: PaperTradePosition = {
       id: `manual_pos_${Date.now()}`,

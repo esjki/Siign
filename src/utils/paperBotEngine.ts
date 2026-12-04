@@ -6,7 +6,7 @@ import {
   ScalpSignal,
   TradingPairInfo,
 } from '../types';
-import { isForexSymbol, getPairPrecision } from './signalEngine';
+import { getPairPrecision, calculatePositionMetrics } from './signalEngine';
 
 export const DEFAULT_BOT_CONFIG: PaperTradingBotConfig = {
   autoPilotEnabled: true,
@@ -369,22 +369,19 @@ export function evaluateAutoPilotEntry(
   const takeProfit1 = Number(signal.tp1.toFixed(precision));
   const takeProfit2 = Number(signal.tp2.toFixed(precision));
 
-  // Position sizing based strictly on risk percentage
-  const riskBudgetUsd = config.balance * (config.riskPercentPerTrade / 100);
-  const slDeltaPercent = entryPrice > 0 ? Math.abs(entryPrice - stopLoss) / entryPrice : 0.002;
-  const safeSlPercent = Math.max(0.0015, slDeltaPercent);
-
-  const positionSizeUsd = Math.min(config.balance * config.leverage, riskBudgetUsd / safeSlPercent);
-  const marginUsd = Number(Math.max(1, positionSizeUsd / config.leverage).toFixed(2));
-
-  const isGold = signal.pair === 'XAUUSD' || signal.pair.includes('GOLD');
-  const isForex = isForexSymbol(signal.pair);
-  const rawUnits = entryPrice > 0 ? positionSizeUsd / entryPrice : 0;
-  const lotQuantity = isGold
-    ? Number((rawUnits / 100).toFixed(2))
-    : isForex
-      ? Number((rawUnits / 100000).toFixed(2))
-      : Number(rawUnits.toFixed(4));
+  // Position sizing based strictly on risk percentage and leverage
+  const posMetrics = calculatePositionMetrics({
+    pair: signal.pair,
+    entryPrice,
+    stopLoss,
+    tp1: takeProfit1,
+    tp2: takeProfit2,
+    accountBalance: config.balance,
+    riskPercentagePerTrade: config.riskPercentPerTrade,
+    leverage: config.leverage,
+  });
+  const marginUsd = Number(Math.max(1, posMetrics.requiredMarginUsd).toFixed(2));
+  const lotQuantity = posMetrics.lotSize;
 
   const strategyNameFa = signal.confluenceFactors[0]?.name
     ? `اسنایپر ضدضرر • ${signal.confluenceFactors[0].name}`

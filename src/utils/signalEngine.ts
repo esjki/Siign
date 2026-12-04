@@ -17,6 +17,110 @@ export function getPairPrecision(pair: string, price: number = 0): number {
   return 2;
 }
 
+export interface PositionMetrics {
+  lotSize: number;
+  formattedVolume: string;
+  positionSizeUsd: number;
+  requiredMarginUsd: number;
+  riskAmountUsd: number;
+  leverage: number;
+  slAccountLossPct: number;
+  tp1AccountProfitPct: number;
+  tp2AccountProfitPct: number;
+  slPriceMovePct: number;
+  tp1PriceMovePct: number;
+  tp2PriceMovePct: number;
+  slMarginRoiPct: number;
+  tp1MarginRoiPct: number;
+  tp2MarginRoiPct: number;
+}
+
+export function calculatePositionMetrics(params: {
+  pair: string;
+  entryPrice: number;
+  stopLoss: number;
+  tp1: number;
+  tp2: number;
+  accountBalance: number;
+  riskPercentagePerTrade: number;
+  leverage: number;
+}): PositionMetrics {
+  const sym = params.pair.toUpperCase();
+  const entry = Math.max(1e-9, params.entryPrice);
+  const balance = Math.max(10, params.accountBalance || 1000);
+  const riskPct = Math.max(0.1, params.riskPercentagePerTrade || 1);
+  const leverage = Math.max(1, Math.min(2000, Math.round(params.leverage || 500)));
+
+  const slDist = Math.abs(entry - params.stopLoss);
+  const tp1Dist = Math.abs(params.tp1 - entry);
+  const tp2Dist = Math.abs(params.tp2 - entry);
+
+  const slFrac = slDist > 0 ? slDist / entry : 0.002;
+  const tp1Frac = tp1Dist / entry;
+  const tp2Frac = tp2Dist / entry;
+
+  const targetRiskUsd = balance * (riskPct / 100);
+  const uncappedNotionalUsd = slFrac > 0 ? targetRiskUsd / slFrac : balance;
+  const maxNotionalUsd = balance * leverage;
+  const positionSizeUsd = Math.min(maxNotionalUsd, uncappedNotionalUsd);
+  const requiredMarginUsd = positionSizeUsd / leverage;
+  const actualRiskUsd = positionSizeUsd * slFrac;
+
+  const isGold = sym === 'XAUUSD' || sym.includes('GOLD');
+  const isForex = isForexSymbol(sym);
+
+  let lotSize = 0;
+  let formattedVolume = '';
+  if (isGold) {
+    const ounces = positionSizeUsd / entry;
+    lotSize = Number(Math.max(0.01, ounces / 100).toFixed(2));
+    formattedVolume = `${lotSize.toFixed(2)} Lot`;
+  } else if (isForex) {
+    let rawLots = 0;
+    if (sym.endsWith('USD')) {
+      rawLots = (positionSizeUsd / entry) / 100000;
+    } else if (sym.startsWith('USD')) {
+      rawLots = positionSizeUsd / 100000;
+    } else {
+      // Cross pair (e.g. EURJPY) -> approximate USD contract value via EURUSD ~1.09
+      rawLots = positionSizeUsd / 109000;
+    }
+    lotSize = Number(Math.max(0.01, rawLots).toFixed(2));
+    formattedVolume = `${lotSize.toFixed(2)} Lot`;
+  } else {
+    const units = positionSizeUsd / entry;
+    lotSize = units < 1 ? Number(units.toFixed(4)) : Number(units.toFixed(2));
+    const baseAsset = sym.replace(/USDT$|USD$/i, '');
+    formattedVolume = `${lotSize} ${baseAsset || 'واحد'}`;
+  }
+
+  const slAccountLossPct = Number(((actualRiskUsd / balance) * 100).toFixed(2));
+  const tp1AccountProfitPct = Number((((positionSizeUsd * tp1Frac) / balance) * 100).toFixed(2));
+  const tp2AccountProfitPct = Number((((positionSizeUsd * tp2Frac) / balance) * 100).toFixed(2));
+
+  const slPriceMovePct = Number((slFrac * 100).toFixed(2));
+  const tp1PriceMovePct = Number((tp1Frac * 100).toFixed(2));
+  const tp2PriceMovePct = Number((tp2Frac * 100).toFixed(2));
+
+  return {
+    lotSize,
+    formattedVolume,
+    positionSizeUsd: Number(positionSizeUsd.toFixed(2)),
+    requiredMarginUsd: Number(requiredMarginUsd.toFixed(2)),
+    riskAmountUsd: Number(actualRiskUsd.toFixed(2)),
+    leverage,
+    slAccountLossPct,
+    tp1AccountProfitPct,
+    tp2AccountProfitPct,
+    slPriceMovePct,
+    tp1PriceMovePct,
+    tp2PriceMovePct,
+    slMarginRoiPct: Number((slFrac * 100 * leverage).toFixed(1)),
+    tp1MarginRoiPct: Number((tp1Frac * 100 * leverage).toFixed(1)),
+    tp2MarginRoiPct: Number((tp2Frac * 100 * leverage).toFixed(1)),
+  };
+}
+
 export interface HigherTimeframeContext {
   candles15m?: Candle[];
   candles1h?: Candle[];

@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Candle, ScalpSignal, RiskManagementSettings } from '../types';
 import { ShieldCheck, ShieldAlert, Sparkles, CheckCircle2, XCircle, ArrowUpRight, ArrowDownRight, Target, AlertTriangle, Scale, RefreshCw, Send } from 'lucide-react';
 import { MarketSentimentHeatmap } from './MarketSentimentHeatmap';
-import { isForexSymbol, getPairPrecision } from '../utils/signalEngine';
+import { isForexSymbol, getPairPrecision, calculatePositionMetrics } from '../utils/signalEngine';
 
 interface SignalCardProps {
   signal: ScalpSignal | null;
@@ -65,6 +65,17 @@ export const SignalCard: React.FC<SignalCardProps> = ({
     const decimals = getPairPrecision(signal.pair, val);
     return val.toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
   };
+
+  const posMetrics = calculatePositionMetrics({
+    pair: signal.pair,
+    entryPrice: signal.entryPrice,
+    stopLoss: signal.stopLoss,
+    tp1: signal.tp1,
+    tp2: signal.tp2,
+    accountBalance: riskSettings.accountBalance,
+    riskPercentagePerTrade: riskSettings.riskPercentagePerTrade,
+    leverage: riskSettings.leverage,
+  });
 
   return (
     <div id="signal-terminal-card" className="bg-[#141820] border border-[#2d3748] p-5 flex flex-col gap-5 shadow-xl relative">
@@ -169,7 +180,7 @@ export const SignalCard: React.FC<SignalCardProps> = ({
             {pricePrefix}{formatPrice(signal.stopLoss)}
           </span>
           <span className="text-[10px] text-[#f56565]/80 font-mono">
-            ریسک: {(Math.abs(signal.entryPrice - signal.stopLoss) / signal.entryPrice * 100).toFixed(2)}%
+            ریسک: -{posMetrics.slAccountLossPct}% بالانس (-{posMetrics.slPriceMovePct}% قیمت)
           </span>
         </div>
 
@@ -183,7 +194,7 @@ export const SignalCard: React.FC<SignalCardProps> = ({
             {pricePrefix}{formatPrice(signal.tp1)}
           </span>
           <span className="text-[10px] text-[#48bb78]/80 font-mono">
-            سود: +{(Math.abs(signal.tp1 - signal.entryPrice) / signal.entryPrice * 100).toFixed(2)}%
+            سود: +{posMetrics.tp1AccountProfitPct}% بالانس (+{posMetrics.tp1MarginRoiPct}% با اهرم)
           </span>
         </div>
 
@@ -197,7 +208,7 @@ export const SignalCard: React.FC<SignalCardProps> = ({
             {pricePrefix}{formatPrice(signal.tp2)}
           </span>
           <span className="text-[10px] text-[#4299e1] font-mono font-bold">
-            R:R = 1 : {signal.riskRewardRatio}
+            +{posMetrics.tp2AccountProfitPct}% بالانس | R:R = 1 : {signal.riskRewardRatio}
           </span>
         </div>
 
@@ -213,11 +224,11 @@ export const SignalCard: React.FC<SignalCardProps> = ({
             <div className="text-xs font-bold text-white uppercase font-mono flex items-center gap-2 flex-wrap">
               <span>محاسبه حجم ورود براساس بالانس ${riskSettings.accountBalance}</span>
               <span className="px-1.5 py-0.2 bg-[#4299e1]/20 text-[#38bdf8] text-[10px] font-bold border border-[#38bdf8]/40">
-                اهرم فعال: 1:{riskSettings.leverage} ({riskSettings.leverage}x)
+                اهرم فعال: 1:{posMetrics.leverage} ({posMetrics.leverage}x)
               </span>
             </div>
             <div className="text-[11px] text-[#718096] mt-0.5 font-sans">
-              حداکثر ضرر مجاز: <strong className="text-[#f56565] font-mono">${signal.capitalRiskAdvice.maxLossUsd}</strong> ({riskSettings.riskPercentagePerTrade}٪) | مارجین مورد نیاز با اهرم ۱:{riskSettings.leverage}: <strong className="text-[#48bb78] font-mono">${((signal.capitalRiskAdvice.recommendedPositionSize * signal.entryPrice) / riskSettings.leverage).toFixed(2)}</strong> (فقط {((100 / riskSettings.leverage)).toFixed(2)}٪)
+              حداکثر ضرر مجاز: <strong className="text-[#f56565] font-mono">${posMetrics.riskAmountUsd}</strong> ({posMetrics.slAccountLossPct}٪) | مارجین مورد نیاز با اهرم ۱:{posMetrics.leverage}: <strong className="text-[#48bb78] font-mono">${posMetrics.requiredMarginUsd.toFixed(2)}</strong> (فقط {(100 / posMetrics.leverage).toFixed(2)}٪)
             </div>
           </div>
         </div>
@@ -225,12 +236,10 @@ export const SignalCard: React.FC<SignalCardProps> = ({
         <div className="bg-[#0f1115] px-3.5 py-1.5 border border-[#2d3748] font-mono text-xs text-white text-left">
           <span className="text-[#94a3b8] text-[10px] block font-sans">حجم مجاز ورود:</span>
           <span className="font-black text-[#48bb78] text-sm">
-            {signal.pair === 'XAUUSD' || signal.pair.includes('GOLD')
-              ? `${(signal.capitalRiskAdvice.recommendedPositionSize / 100).toFixed(2)} Lot طلا`
-              : `${signal.capitalRiskAdvice.recommendedPositionSize} واحد`}
+            {posMetrics.formattedVolume}
           </span>
           {(signal.pair === 'XAUUSD' || signal.pair.includes('GOLD')) && (
-            <span className="text-[10px] text-[#718096] block font-sans">({signal.capitalRiskAdvice.recommendedPositionSize} اونس)</span>
+            <span className="text-[10px] text-[#718096] block font-sans">({(posMetrics.lotSize * 100).toFixed(2)} اونس)</span>
           )}
         </div>
       </div>

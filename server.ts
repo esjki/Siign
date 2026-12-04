@@ -3,6 +3,7 @@ import path from 'path';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
 import { telegram247Service } from './server/telegramBot';
+import { walletClusterScanner } from './server/walletClusterScanner';
 import type { Candle, MarketNewsItem } from './src/types';
 
 dotenv.config();
@@ -4917,6 +4918,42 @@ app.post('/api/telegram/settings', (req, res) => {
     }
     patch.scanPairs = body.scanPairs;
   }
+  if ('leverage' in body) {
+    if (typeof body.leverage !== 'number' || !Number.isFinite(body.leverage) || body.leverage < 1 || body.leverage > 2000) {
+      return res.status(400).json({ ok: false, error: 'مقدار اهرم (leverage) باید بین ۱ تا ۲۰۰۰ باشد.' });
+    }
+    patch.leverage = body.leverage;
+  }
+  if ('accountBalance' in body) {
+    if (typeof body.accountBalance !== 'number' || !Number.isFinite(body.accountBalance) || body.accountBalance < 10 || body.accountBalance > 10000000) {
+      return res.status(400).json({ ok: false, error: 'مقدار بالانس باید بین ۱۰ تا ۱۰,۰۰۰,۰۰۰ دلار باشد.' });
+    }
+    patch.accountBalance = body.accountBalance;
+  }
+  if ('riskPercentagePerTrade' in body) {
+    if (typeof body.riskPercentagePerTrade !== 'number' || !Number.isFinite(body.riskPercentagePerTrade) || body.riskPercentagePerTrade < 0.1 || body.riskPercentagePerTrade > 10) {
+      return res.status(400).json({ ok: false, error: 'مقدار درصد ریسک باید بین ۰.۱ تا ۱۰ باشد.' });
+    }
+    patch.riskPercentagePerTrade = body.riskPercentagePerTrade;
+  }
+  if ('autoWalletClusterBroadcast' in body) {
+    if (typeof body.autoWalletClusterBroadcast !== 'boolean') {
+      return res.status(400).json({ ok: false, error: 'مقدار autoWalletClusterBroadcast باید boolean باشد.' });
+    }
+    patch.autoWalletClusterBroadcast = body.autoWalletClusterBroadcast;
+  }
+  if ('minWalletClusterCount' in body) {
+    if (typeof body.minWalletClusterCount !== 'number' || !Number.isFinite(body.minWalletClusterCount) || body.minWalletClusterCount < 2 || body.minWalletClusterCount > 10) {
+      return res.status(400).json({ ok: false, error: 'حداقل تعداد کیف پول باید بین ۲ تا ۱۰ باشد.' });
+    }
+    patch.minWalletClusterCount = body.minWalletClusterCount;
+  }
+  if ('walletRequireTrendAlign' in body) {
+    if (typeof body.walletRequireTrendAlign !== 'boolean') {
+      return res.status(400).json({ ok: false, error: 'مقدار walletRequireTrendAlign باید boolean باشد.' });
+    }
+    patch.walletRequireTrendAlign = body.walletRequireTrendAlign;
+  }
 
   const updated = telegram247Service.updateSettings(patch);
   return res.json({
@@ -4924,6 +4961,32 @@ app.post('/api/telegram/settings', (req, res) => {
     settings: updated,
     status: telegram247Service.getPublicStatus(),
   });
+});
+
+app.get('/api/telegram/wallet-clusters', async (req, res) => {
+  try {
+    const force = req.query.force === '1' || req.query.force === 'true';
+    const scan = await walletClusterScanner.scanClusters(force);
+    const status = telegram247Service.getPublicStatus();
+    const minWallets = status.settings.minWalletClusterCount ?? 3;
+    return res.json({
+      ok: true,
+      scannedWalletsCount: scan.scannedWalletsCount,
+      scannedAt: scan.scannedAt,
+      source: scan.source,
+      minWalletClusterCount: minWallets,
+      clusters: scan.clusters.slice(0, 12).map(c => ({
+        ...c,
+        qualified:
+          c.dominantCount >= minWallets &&
+          c.dominantTotalUsd >= 50_000 &&
+          c.dominancePct >= 62 &&
+          c.dominantCount >= Math.max(c.opposingCount * 1.5, c.opposingCount + 2),
+      })),
+    });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'خطا در اسکن کیف پول‌های Hyperliquid.' });
+  }
 });
 
 app.post('/api/telegram/broadcast-signal', async (req, res) => {
