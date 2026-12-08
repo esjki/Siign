@@ -383,26 +383,32 @@ export function generate1MinuteSignal(
   }
 
   let tf1hTrend: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
+  let tf1hRsi = 50;
   const ext1h = higherTfContext?.candles1h;
   if (ext1h && ext1h.length >= 35) {
-    const ind1h = computeAllIndicators(ext1h.slice(0, -1));
-    const adx1h = calculateADX(ext1h.slice(0, -1), 14);
+    const ext1hClosed = ext1h.slice(0, -1);
+    const ind1h = computeAllIndicators(ext1hClosed);
+    const prevInd1h = ext1hClosed.length >= 36 ? computeAllIndicators(ext1hClosed.slice(0, -1)) : ind1h;
+    const adx1h = calculateADX(ext1hClosed, 14);
+    tf1hRsi = ind1h.rsi;
     if (
       ind1h.ema9 > ind1h.ema21 &&
-      ind1h.ema21 >= ind1h.ema50 &&
+      ind1h.ema21 > ind1h.ema50 &&
+      ind1h.ema21 >= prevInd1h.ema21 &&
       currentPrice > ind1h.ema50 &&
       currentPrice > ind1h.ema21 &&
-      adx1h.plusDI > adx1h.minusDI &&
-      adx1h.adx >= 19
+      adx1h.plusDI > adx1h.minusDI + 1.0 &&
+      adx1h.adx >= 20
     ) {
       tf1hTrend = 'BULLISH';
     } else if (
       ind1h.ema9 < ind1h.ema21 &&
-      ind1h.ema21 <= ind1h.ema50 &&
+      ind1h.ema21 < ind1h.ema50 &&
+      ind1h.ema21 <= prevInd1h.ema21 &&
       currentPrice < ind1h.ema50 &&
       currentPrice < ind1h.ema21 &&
-      adx1h.minusDI > adx1h.plusDI &&
-      adx1h.adx >= 19
+      adx1h.minusDI > adx1h.plusDI + 1.0 &&
+      adx1h.adx >= 20
     ) {
       tf1hTrend = 'BEARISH';
     }
@@ -417,27 +423,37 @@ export function generate1MinuteSignal(
   const recent6Closed = closedHistory.slice(-6);
   const greenCount6 = recent6Closed.filter(c => c.close > c.open).length;
   const redCount6 = recent6Closed.filter(c => c.close < c.open).length;
-  const hasPullbackToValueLong = closedHistory.slice(-5).some(c => c.low <= indicators.ema21 + atr * 0.45);
-  const hasPullbackToValueShort = closedHistory.slice(-5).some(c => c.high >= indicators.ema21 - atr * 0.45);
+  const hasPullbackToValueLong = closedHistory.slice(-4).some(c => c.low <= indicators.ema21 + atr * 0.4);
+  const hasPullbackToValueShort = closedHistory.slice(-4).some(c => c.high >= indicators.ema21 - atr * 0.4);
+
+  // EMA21 slope confirmation & blow-off climax candle guard
+  const isEma21Rising = indicators.ema21 > closedIndicators.ema21;
+  const isEma21Falling = indicators.ema21 < closedIndicators.ema21;
+  const isClimaxCandle = closedRange > atr * 2.4 || closedBody > atr * 1.9;
+  const isTinyDoji = closedBody < atr * 0.22;
 
   // Anti-Chop, Anti-Chasing & Blow-off Exhaustion Safety Checks
-  const isStrongTrendRegime = adxData.adx >= 19 && adxData.adx <= 54 && chopIndex <= 58;
-  const isChoppyMarket = (chopIndex > 59 && adxData.adx < 21) || adxData.adx < 19 || adxData.adx > 55;
-  const isDeadVolatility = indicators.bollinger.bandwidth < (isForex ? 0.025 : 0.04) && !hasBullishSmc && !hasBearishSmc;
+  const isStrongTrendRegime = adxData.adx >= 21 && adxData.adx <= 50 && chopIndex <= 54;
+  const isChoppyMarket = (chopIndex > 56 && adxData.adx < 24) || chopIndex > 60 || adxData.adx < 20 || adxData.adx > 52;
+  const isDeadVolatility = indicators.bollinger.bandwidth < (isForex ? 0.03 : 0.05) && !hasBullishSmc && !hasBearishSmc;
   const isBullishOverextended =
-    indicators.rsi > 71 ||
-    (currentPrice - indicators.ema21) > atr * 1.9 ||
-    (currentPrice - indicators.ema50) > atr * 3.1 ||
+    indicators.rsi > 68 ||
+    tf1hRsi > 70 ||
+    (currentPrice - indicators.ema21) > atr * 1.65 ||
+    (currentPrice - indicators.ema50) > atr * 2.8 ||
     greenCount6 >= 5 ||
-    (rangePos40 > 0.82 && (currentPrice - indicators.ema21) > atr * 1.1);
+    rangePos40 > 0.86 ||
+    (rangePos40 > 0.78 && (currentPrice - indicators.ema21) > atr * 0.95);
   const isBearishOverextended =
-    indicators.rsi < 29 ||
-    (indicators.ema21 - currentPrice) > atr * 1.9 ||
-    (indicators.ema50 - currentPrice) > atr * 3.1 ||
+    indicators.rsi < 32 ||
+    tf1hRsi < 30 ||
+    (indicators.ema21 - currentPrice) > atr * 1.65 ||
+    (indicators.ema50 - currentPrice) > atr * 2.8 ||
     redCount6 >= 5 ||
-    (rangePos40 < 0.18 && (indicators.ema21 - currentPrice) > atr * 1.1);
-  const hasBearishRejectionWick = closedUpperWick > closedBody * 1.15 && closedUpperWick > atr * 0.45;
-  const hasBullishRejectionWick = closedLowerWick > closedBody * 1.15 && closedLowerWick > atr * 0.45;
+    rangePos40 < 0.14 ||
+    (rangePos40 < 0.22 && (indicators.ema21 - currentPrice) > atr * 0.95);
+  const hasBearishRejectionWick = closedUpperWick > closedBody * 1.0 && closedUpperWick > atr * 0.4;
+  const hasBullishRejectionWick = closedLowerWick > closedBody * 1.0 && closedLowerWick > atr * 0.4;
 
   // Build Strict Confluence Factors for Bullish (BUY) — exact 100-point scale
   const buyFactors = [
@@ -572,10 +588,29 @@ export function generate1MinuteSignal(
   let marketRegime: ScalpSignal['marketRegime'] = isChoppyMarket ? 'RANGING_CHOPPY' : 'TRENDING';
   let rejectionReasonFa: string | undefined;
 
-  // Strict Institutional Anti-Loss Thresholds
-  const SNIPER_ENTRY_THRESHOLD = 78;
-  const STRONG_THRESHOLD = 88;
-  const MIN_SCORE_LEAD = 18;
+  // Strict Institutional Anti-Loss Thresholds (Ultra-Precision Sniper Mode)
+  const SNIPER_ENTRY_THRESHOLD = 84;
+  const STRONG_THRESHOLD = 91;
+  const MIN_SCORE_LEAD = 24;
+  const buyPassedCount = buyFactors.filter(f => f.passed).length;
+  const sellPassedCount = sellFactors.filter(f => f.passed).length;
+
+  // Pre-compute realistic anti-wick Stop-Loss floors so we can also validate room-to-target
+  const isHigherTf = timeframe === '15m' || timeframe === '30m' || timeframe === '1h';
+  const spreadBuffer = currentPrice * 0.00025;
+  const minSlFloor = FOREX_5_DECIMALS.has(pair.toUpperCase())
+    ? Math.max(atr * 2.1, isHigherTf ? 0.0016 : 0.0010)
+    : FOREX_3_DECIMALS.has(pair.toUpperCase())
+      ? Math.max(atr * 2.1, isHigherTf ? 0.22 : 0.14)
+      : pair.toUpperCase() === 'XAUUSD'
+        ? Math.max(atr * 2.1, isHigherTf ? 5.5 : 3.2)
+        : Math.max(atr * 2.1, currentPrice * (isHigherTf ? 0.0060 : 0.0032));
+
+  const recentLow12 = Math.min(...closedHistory.slice(-12).map(c => c.low));
+  const recentHigh12 = Math.max(...closedHistory.slice(-12).map(c => c.high));
+  const maxSlCap = Math.max(atr * 3.4, minSlFloor * 1.65);
+  const longSlDist = Math.min(maxSlCap, Math.max(Math.max(0, currentPrice - recentLow12) + atr * 0.55, minSlFloor));
+  const shortSlDist = Math.min(maxSlCap, Math.max(Math.max(0, recentHigh12 - currentPrice) + atr * 0.55, minSlFloor));
 
   if (isNewsTrap) {
     signalType = 'HIGH_RISK_NEWS';
@@ -587,23 +622,29 @@ export function generate1MinuteSignal(
     marketRegime = 'RANGING_CHOPPY';
     finalScore = Math.min(62, Math.max(buyScore, sellScore));
     rejectionReasonFa = `فیلتر ضدضرر فعال: بازار در حالت رنج/فرسایشی است (ADX=${adxData.adx} | Chop=${chopIndex}) و احتمال استاپ‌هانت بالاست.`;
-  } else if (buyScore >= SNIPER_ENTRY_THRESHOLD && buyScore >= sellScore + MIN_SCORE_LEAD) {
-    // Hard Directional Integrity Lock (never buy into drops, rejection wicks, overextension, missing pullback, or opposing HTF/1H)
+  } else if (buyScore >= SNIPER_ENTRY_THRESHOLD && buyScore >= sellScore + MIN_SCORE_LEAD && buyPassedCount >= 6) {
+    // Hard Directional Integrity Lock (never buy into drops, rejection wicks, climax spikes, overextension, missing pullback, or opposing HTF/1H)
     const isActivelyDropping =
       closedCandle.close <= closedCandle.open ||
       liveCandle.close < closedCandle.open ||
       closedCandle.close < prevClosedCandle.close;
-    const isBelowTrendEma = currentPrice < indicators.ema21 || closedCandle.close <= indicators.ema9;
+    const isBelowTrendEma = currentPrice < indicators.ema21 || closedCandle.close <= indicators.ema9 || !isEmaStrongBullish || !isEma21Rising;
     const isCounterHigherTf =
       tf5mTrend !== 'BULLISH' ||
       tf15mTrend !== 'BULLISH' ||
       tf1hTrend === 'BEARISH' ||
       Boolean(ext1h && ext1h.length >= 35 && tf1hTrend !== 'BULLISH');
+    const missingCoreConfirm = !isPriceStrictlyAboveVwap || !isMacdBullish;
+    const tooCloseToResistance = (hi40 - currentPrice) < atr * 0.65 && rangePos40 > 0.80;
 
     if (isBullishOverextended) {
       signalType = 'WAIT_CHOPPY';
       finalScore = Math.min(68, buyScore);
       rejectionReasonFa = 'فیلتر ضدضرر: قیمت در ناحیه اشباع/جهش بیش‌ازحد است (جلوگیری از خرید در سقف).';
+    } else if (isClimaxCandle || isTinyDoji) {
+      signalType = 'WAIT_CHOPPY';
+      finalScore = Math.min(68, buyScore);
+      rejectionReasonFa = 'فیلتر ضدضرر: کندل اخیر اسپایک هیجانی یا دوجی بی‌قدرت است؛ صبر برای پولبک سالم.';
     } else if (hasBearishRejectionWick) {
       signalType = 'WAIT_CHOPPY';
       finalScore = Math.min(68, buyScore);
@@ -612,43 +653,53 @@ export function generate1MinuteSignal(
       signalType = 'WAIT_CHOPPY';
       finalScore = Math.min(68, buyScore);
       rejectionReasonFa = 'فیلتر ضدضرر: کندل اخیر تثبیت صعودی ندارد؛ ورود خرید خلاف کندل مسدود شد.';
-    } else if (isBelowTrendEma) {
+    } else if (isBelowTrendEma || missingCoreConfirm) {
       signalType = 'WAIT_CHOPPY';
       finalScore = Math.min(69, buyScore);
-      rejectionReasonFa = 'فیلتر ضدضرر: قیمت زیر میانگین روند EMA9/EMA21 قرار دارد؛ ورود خرید مسدود شد.';
+      rejectionReasonFa = 'فیلتر ضدضرر: آرایش کامل EMA/VWAP/MACD صعودی هنوز تایید نشده است.';
     } else if (!hasPullbackToValueLong && !recentBullishSweep) {
       signalType = 'WAIT_CHOPPY';
       finalScore = Math.min(69, buyScore);
       rejectionReasonFa = 'فیلتر ضدضرر: قیمت بدون پولبک به ناحیه ارزش EMA21 است؛ ورود در میانه موج مسدود شد.';
+    } else if (tooCloseToResistance) {
+      signalType = 'WAIT_CHOPPY';
+      finalScore = Math.min(69, buyScore);
+      rejectionReasonFa = 'فیلتر ضدضرر: قیمت دقیقاً زیر مقاومت سقف ۴۰ کندل اخیر قرار دارد؛ خرید مسدود شد.';
     } else if (isCounterHigherTf) {
       signalType = 'WAIT_CHOPPY';
       finalScore = Math.min(69, buyScore);
       rejectionReasonFa = 'فیلتر ضدضرر: روند تایم‌فریم‌های 5M، 15M یا 1H با خرید هم‌راستا نیست.';
     } else {
-      signalType = (buyScore >= STRONG_THRESHOLD && tf5mTrend === 'BULLISH' && tf15mTrend === 'BULLISH' && (tf1hTrend === 'BULLISH' || !ext1h || ext1h.length < 35))
+      signalType = (buyScore >= STRONG_THRESHOLD && buyPassedCount >= 7 && tf5mTrend === 'BULLISH' && tf15mTrend === 'BULLISH' && (tf1hTrend === 'BULLISH' || !ext1h || ext1h.length < 35))
         ? 'STRONG_BUY'
         : 'BUY';
       confluenceFactors = buyFactors;
       finalScore = buyScore;
       marketRegime = recentBullishSweep ? 'REVERSAL_SWEEP' : 'TRENDING';
     }
-  } else if (sellScore >= SNIPER_ENTRY_THRESHOLD && sellScore >= buyScore + MIN_SCORE_LEAD) {
-    // Hard Directional Integrity Lock (never sell into pumps, rejection hammers, oversold bottoms, missing pullback, or opposing HTF/1H)
+  } else if (sellScore >= SNIPER_ENTRY_THRESHOLD && sellScore >= buyScore + MIN_SCORE_LEAD && sellPassedCount >= 6) {
+    // Hard Directional Integrity Lock (never sell into pumps, rejection hammers, climax dumps, oversold bottoms, missing pullback, or opposing HTF/1H)
     const isActivelyRising =
       closedCandle.close >= closedCandle.open ||
       liveCandle.close > closedCandle.open ||
       closedCandle.close > prevClosedCandle.close;
-    const isAboveTrendEma = currentPrice > indicators.ema21 || closedCandle.close >= indicators.ema9;
+    const isAboveTrendEma = currentPrice > indicators.ema21 || closedCandle.close >= indicators.ema9 || !isEmaStrongBearish || !isEma21Falling;
     const isCounterHigherTf =
       tf5mTrend !== 'BEARISH' ||
       tf15mTrend !== 'BEARISH' ||
       tf1hTrend === 'BULLISH' ||
       Boolean(ext1h && ext1h.length >= 35 && tf1hTrend !== 'BEARISH');
+    const missingCoreConfirm = !isPriceStrictlyBelowVwap || !isMacdBearish;
+    const tooCloseToSupport = (currentPrice - lo40) < atr * 0.65 && rangePos40 < 0.20;
 
     if (isBearishOverextended) {
       signalType = 'WAIT_CHOPPY';
       finalScore = Math.min(68, sellScore);
       rejectionReasonFa = 'فیلتر ضدضرر: قیمت در ناحیه اشباع فروش/ریزش شدید است (جلوگیری از فروش در کف).';
+    } else if (isClimaxCandle || isTinyDoji) {
+      signalType = 'WAIT_CHOPPY';
+      finalScore = Math.min(68, sellScore);
+      rejectionReasonFa = 'فیلتر ضدضرر: کندل اخیر ریزش هیجانی یا دوجی بی‌قدرت است؛ صبر برای پولبک سالم.';
     } else if (hasBullishRejectionWick) {
       signalType = 'WAIT_CHOPPY';
       finalScore = Math.min(68, sellScore);
@@ -657,20 +708,24 @@ export function generate1MinuteSignal(
       signalType = 'WAIT_CHOPPY';
       finalScore = Math.min(68, sellScore);
       rejectionReasonFa = 'فیلتر ضدضرر: کندل اخیر تثبیت نزولی ندارد؛ ورود فروش خلاف کندل مسدود شد.';
-    } else if (isAboveTrendEma) {
+    } else if (isAboveTrendEma || missingCoreConfirm) {
       signalType = 'WAIT_CHOPPY';
       finalScore = Math.min(69, sellScore);
-      rejectionReasonFa = 'فیلتر ضدضرر: قیمت بالای میانگین روند EMA9/EMA21 قرار دارد؛ ورود فروش مسدود شد.';
+      rejectionReasonFa = 'فیلتر ضدضرر: آرایش کامل EMA/VWAP/MACD نزولی هنوز تایید نشده است.';
     } else if (!hasPullbackToValueShort && !recentBearishSweep) {
       signalType = 'WAIT_CHOPPY';
       finalScore = Math.min(69, sellScore);
       rejectionReasonFa = 'فیلتر ضدضرر: قیمت بدون پولبک به مقاومت EMA21 است؛ ورود در میانه ریزش مسدود شد.';
+    } else if (tooCloseToSupport) {
+      signalType = 'WAIT_CHOPPY';
+      finalScore = Math.min(69, sellScore);
+      rejectionReasonFa = 'فیلتر ضدضرر: قیمت دقیقاً روی حمایت کف ۴۰ کندل اخیر قرار دارد؛ فروش مسدود شد.';
     } else if (isCounterHigherTf) {
       signalType = 'WAIT_CHOPPY';
       finalScore = Math.min(69, sellScore);
       rejectionReasonFa = 'فیلتر ضدضرر: روند تایم‌فریم‌های 5M، 15M یا 1H با فروش هم‌راستا نیست.';
     } else {
-      signalType = (sellScore >= STRONG_THRESHOLD && tf5mTrend === 'BEARISH' && tf15mTrend === 'BEARISH' && (tf1hTrend === 'BEARISH' || !ext1h || ext1h.length < 35))
+      signalType = (sellScore >= STRONG_THRESHOLD && sellPassedCount >= 7 && tf5mTrend === 'BEARISH' && tf15mTrend === 'BEARISH' && (tf1hTrend === 'BEARISH' || !ext1h || ext1h.length < 35))
         ? 'STRONG_SELL'
         : 'SELL';
       confluenceFactors = sellFactors;
@@ -685,17 +740,6 @@ export function generate1MinuteSignal(
       : 'عدم هم‌گرایی کافی اندیکاتورها — صبر برای ستاپ مطمئن جهت حفظ سرمایه.';
   }
 
-  // Calculate Precision Targets & Realistic Anti-Wick Stop Loss (scaled cleanly to timeframe + asset noise)
-  const isHigherTf = timeframe === '15m' || timeframe === '30m' || timeframe === '1h';
-  const spreadBuffer = currentPrice * 0.00025;
-  const minSlFloor = FOREX_5_DECIMALS.has(pair.toUpperCase())
-    ? Math.max(atr * 1.6, isHigherTf ? 0.0010 : 0.0008)
-    : FOREX_3_DECIMALS.has(pair.toUpperCase())
-      ? Math.max(atr * 1.6, isHigherTf ? 0.13 : 0.10)
-      : pair.toUpperCase() === 'XAUUSD'
-        ? Math.max(atr * 1.6, isHigherTf ? 3.4 : 2.2)
-        : Math.max(atr * 1.6, currentPrice * (isHigherTf ? 0.0038 : 0.0024));
-
   const entryPrice = roundPrice(currentPrice);
   const entryRange: [number, number] = [roundPrice(currentPrice - spreadBuffer), roundPrice(currentPrice + spreadBuffer)];
   let stopLoss = entryPrice;
@@ -704,35 +748,25 @@ export function generate1MinuteSignal(
   let tp3 = entryPrice;
 
   if (signalType === 'STRONG_BUY' || signalType === 'BUY') {
-    const recentLow = Math.min(...candles.slice(-8).map(c => c.low));
-    const structureDist = Math.max(0, currentPrice - recentLow) + atr * 0.35;
-    const maxSlCap = Math.max(atr * 2.75, minSlFloor * 1.55);
-    const slDist = Math.min(maxSlCap, Math.max(structureDist, minSlFloor));
-    stopLoss = roundPrice(currentPrice - slDist);
-
-    tp1 = roundPrice(currentPrice + slDist * 1.2);
-    tp2 = roundPrice(currentPrice + slDist * 2.05);
-    tp3 = roundPrice(currentPrice + slDist * 3.0);
+    stopLoss = roundPrice(currentPrice - longSlDist);
+    tp1 = roundPrice(currentPrice + longSlDist * 1.05);
+    tp2 = roundPrice(currentPrice + longSlDist * 2.0);
+    tp3 = roundPrice(currentPrice + longSlDist * 3.0);
   } else if (signalType === 'STRONG_SELL' || signalType === 'SELL') {
-    const recentHigh = Math.max(...candles.slice(-8).map(c => c.high));
-    const structureDist = Math.max(0, recentHigh - currentPrice) + atr * 0.35;
-    const maxSlCap = Math.max(atr * 2.75, minSlFloor * 1.55);
-    const slDist = Math.min(maxSlCap, Math.max(structureDist, minSlFloor));
-    stopLoss = roundPrice(currentPrice + slDist);
-
-    tp1 = roundPrice(currentPrice - slDist * 1.2);
-    tp2 = roundPrice(currentPrice - slDist * 2.05);
-    tp3 = roundPrice(currentPrice - slDist * 3.0);
+    stopLoss = roundPrice(currentPrice + shortSlDist);
+    tp1 = roundPrice(currentPrice - shortSlDist * 1.05);
+    tp2 = roundPrice(currentPrice - shortSlDist * 2.0);
+    tp3 = roundPrice(currentPrice - shortSlDist * 3.0);
   } else {
     stopLoss = roundPrice(currentPrice - minSlFloor);
-    tp1 = roundPrice(currentPrice + minSlFloor * 1.2);
-    tp2 = roundPrice(currentPrice + minSlFloor * 2.05);
+    tp1 = roundPrice(currentPrice + minSlFloor * 1.05);
+    tp2 = roundPrice(currentPrice + minSlFloor * 2.0);
     tp3 = roundPrice(currentPrice + minSlFloor * 3.0);
   }
 
   const slDelta = Math.abs(entryPrice - stopLoss);
   const tp1Delta = Math.abs(tp1 - entryPrice);
-  const rrRatio = slDelta > 0 ? Number((tp1Delta / slDelta).toFixed(2)) : 1.2;
+  const rrRatio = slDelta > 0 ? Number((tp1Delta / slDelta).toFixed(2)) : 1.05;
 
   // Strict Capital Management Calculator
   const riskAmountUsd = (riskSettings.accountBalance * (riskSettings.riskPercentagePerTrade / 100));

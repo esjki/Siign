@@ -4979,9 +4979,11 @@ app.get('/api/telegram/wallet-clusters', async (req, res) => {
         ...c,
         qualified:
           c.dominantCount >= minWallets &&
-          c.dominantTotalUsd >= 50_000 &&
-          c.dominancePct >= 62 &&
-          c.dominantCount >= Math.max(c.opposingCount * 1.5, c.opposingCount + 2),
+          c.dominantTotalUsd >= 150_000 &&
+          c.dominancePct >= 70 &&
+          c.dominantCount >= Math.max(c.opposingCount * 2, c.opposingCount + 2) &&
+          c.dominantUnrealizedPnlUsd >= 0 &&
+          c.inProfitWalletCount >= Math.ceil(c.dominantCount * 0.5),
       })),
     });
   } catch {

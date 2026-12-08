@@ -29,6 +29,8 @@ export interface WalletClusterSnapshot {
   avgEntryPx: number;
   dominancePct: number; // % of total USD on dominant side
   walletAgreementPct: number; // % of wallets on dominant side
+  dominantUnrealizedPnlUsd: number; // Net unrealized PnL of dominant side wallets
+  inProfitWalletCount: number; // How many dominant wallets are currently in profit
   sampleWallets: SmartWalletVote[];
   updatedAt: number;
 }
@@ -215,7 +217,7 @@ class RealWalletClusterScanner {
 
   public async fetchHyperliquidCandles(
     coinOrSymbol: string,
-    interval: '5m' | '15m',
+    interval: '5m' | '15m' | '1h',
     limit = 80
   ): Promise<Candle[]> {
     let coin = String(coinOrSymbol || '')
@@ -225,7 +227,12 @@ class RealWalletClusterScanner {
     if (coin === 'XAUUSD') coin = 'PAXG';
     if (!coin) return [];
 
-    const intervalMs = interval === '5m' ? 5 * 60 * 1000 : 15 * 60 * 1000;
+    const intervalMs =
+      interval === '5m'
+        ? 5 * 60 * 1000
+        : interval === '1h'
+          ? 60 * 60 * 1000
+          : 15 * 60 * 1000;
     const endTime = Date.now();
     const startTime = endTime - Math.max(limit + 10, 40) * intervalMs;
 
@@ -362,6 +369,11 @@ class RealWalletClusterScanner {
                 Math.max(1, validEntries.reduce((acc, v) => acc + v.positionValueUsd, 0))
               : midsMap[symbol] || 0;
 
+          const dominantUnrealizedPnlUsd = Math.round(
+            domList.reduce((acc, v) => acc + (Number.isFinite(v.unrealizedPnlUsd) ? v.unrealizedPnlUsd : 0), 0)
+          );
+          const inProfitWalletCount = domList.filter(v => v.unrealizedPnlUsd > 0).length;
+
           clusters.push({
             symbol,
             coin: grp.coin,
@@ -377,6 +389,8 @@ class RealWalletClusterScanner {
             avgEntryPx,
             dominancePct: Math.round((domUsd / totalUsd) * 100),
             walletAgreementPct: Math.round((domCount / totalCount) * 100),
+            dominantUnrealizedPnlUsd,
+            inProfitWalletCount,
             sampleWallets: domList.slice(0, 5),
             updatedAt: Date.now(),
           });

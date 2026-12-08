@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { Candle, MarketNewsItem, RiskManagementSettings, ScalpSignal } from '../src/types';
 import { generate1MinuteSignal, calculatePositionMetrics } from '../src/utils/signalEngine';
-import { computeAllIndicators } from '../src/utils/indicators';
+import { computeAllIndicators, calculateADX, calculateChoppiness } from '../src/utils/indicators';
 import { walletClusterScanner, WalletClusterSnapshot, WalletClusterScanSummary } from './walletClusterScanner';
 
 export interface TelegramScannerSettings {
@@ -171,7 +171,7 @@ class Telegram247Service {
     autoWalletClusterBroadcast: true,
     minWalletClusterCount: 3,
     walletRequireTrendAlign: true,
-    minConfluence: 82,
+    minConfluence: 86,
     scanPairs: ['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'EURJPY', 'BTCUSDT', 'ETHUSDT'],
     leverage: 500,
     accountBalance: 1000,
@@ -971,12 +971,67 @@ class Telegram247Service {
 
     if (!isActionable) return false;
     if (!signal.newsFilterStatus?.safeToTrade) return false;
-    if (signal.confluenceScore < Math.max(this.settings.minConfluence, 80)) return false;
+    if (signal.confluenceScore < Math.max(this.settings.minConfluence, 84)) return false;
     if (signal.marketRegime === 'RANGING_CHOPPY') return false;
     if (!signal.multiTimeframeStatus.aligned) return false;
     if (signal.multiTimeframeStatus.tf5m !== signal.multiTimeframeStatus.tf15m) return false;
-    if (signal.riskRewardRatio < 1.15) return false;
+    if (signal.riskRewardRatio < 1.0) return false;
     return true;
+  }
+
+  private getUsdBias(symbol: string, direction: 'LONG' | 'SHORT'): 'USD_UP' | 'USD_DOWN' | null {
+    const sym = symbol.toUpperCase();
+    // Quote USD pairs (e.g. EURUSD, GBPUSD, AUDUSD, XAUUSD): LONG = USD weak, SHORT = USD strong
+    if (sym === 'EURUSD' || sym === 'GBPUSD' || sym === 'AUDUSD' || sym === 'XAUUSD') {
+      return direction === 'LONG' ? 'USD_DOWN' : 'USD_UP';
+    }
+    // Base USD pairs (e.g. USDCHF, USDJPY, USDCAD): LONG = USD strong, SHORT = USD weak
+    if (sym === 'USDCHF' || sym === 'USDJPY' || sym === 'USDCAD') {
+      return direction === 'LONG' ? 'USD_UP' : 'USD_DOWN';
+    }
+    return null;
+  }
+
+  private hasCorrelatedConflict(symbol: string, direction: 'LONG' | 'SHORT'): boolean {
+    const maxAgeMs = 12 * 60 * 60 * 1000;
+    const now = Date.now();
+    const active = this.trackedSignals.filter(
+      t => (t.status === 'ACTIVE' || t.status === 'TP1_HIT') && now - t.openedAt < maxAgeMs
+    );
+
+    // 1. Quality over quantity: cap total concurrent open positions at 4
+    if (active.length >= 4) return true;
+
+    const sym = symbol.toUpperCase();
+    const isCrypto = !isForexSymbol(sym) && sym !== 'XAUUSD';
+
+    // 2. Cap correlated same-direction crypto trades at 2 so one market-wide squeeze can't stop out 3-4 trades at once
+    if (isCrypto) {
+      const sameSideCrypto = active.filter(
+        t => !isForexSymbol(t.symbol) && t.symbol !== 'XAUUSD' && t.direction === direction
+      );
+      if (sameSideCrypto.length >= 2) return true;
+    }
+
+    // 3. Block contradictory USD-bias Forex pairs (e.g. EURUSD LONG + USDCHF LONG at the same time!)
+    const candidateUsdBias = this.getUsdBias(sym, direction);
+    if (candidateUsdBias && isForexSymbol(sym)) {
+      const hasOppositeUsdForex = active.some(t => {
+        if (!isForexSymbol(t.symbol)) return false;
+        const activeBias = this.getUsdBias(t.symbol, t.direction);
+        return activeBias !== null && activeBias !== candidateUsdBias;
+      });
+      if (hasOppositeUsdForex) return true;
+
+      // Also cap same-USD-bias Forex trades at 2 to avoid over-exposure to a single USD spike
+      const sameUsdForex = active.filter(t => {
+        if (!isForexSymbol(t.symbol)) return false;
+        return this.getUsdBias(t.symbol, t.direction) === candidateUsdBias;
+      });
+      if (sameUsdForex.length >= 2) return true;
+    }
+
+    return false;
   }
 
   private hasActiveSignalOnSymbol(symbol: string): TrackedTelegramSignal | undefined {
@@ -1050,20 +1105,26 @@ class Telegram247Service {
         // Skip Forex auto-entries during illiquid NY/Tokyo rollover window (22:00-23:59 UTC)
         if (isForexSymbol(symbol) && (utcHour === 22 || utcHour === 23)) continue;
 
-        // 2. Symbol-wide minimum cooldown (20m) across ALL directions to prevent rapid flips
+        // 2. Symbol-wide minimum cooldown (30m) across ALL directions to prevent rapid flips
         const lastSym = this.symbolCooldowns.get(symbol);
-        if (lastSym && now - lastSym.timestamp < 20 * 60 * 1000) continue;
+        if (lastSym && now - lastSym.timestamp < 30 * 60 * 1000) continue;
 
-        // 3. Post-SL Anti-Revenge Lock: after a Stop-Loss, wait 45m before ANY entry on this symbol
+        // 3. Post-SL Anti-Revenge Lock: after a Stop-Loss, wait 90m before ANY re-entry on this symbol
         const postSl = this.postSlLocks.get(symbol);
-        if (postSl && now - postSl.timestamp < 45 * 60 * 1000) continue;
+        if (postSl && now - postSl.timestamp < 90 * 60 * 1000) continue;
 
         // Fetch 15m primary candles + 1h macro structure in parallel
-        const [{ candles, latestPrice }, klines1h] = await Promise.all([
+        const [k15Res, klines1h] = await Promise.all([
           this.deps.fetchKlines(symbol, '15m', 120),
-          this.deps.fetchKlines(symbol, '1h', 100).catch(() => ({ candles: [] as Candle[] })),
+          this.deps.fetchKlines(symbol, '1h', 100).catch(() => ({ candles: [] as Candle[], source: 'err' })),
         ]);
-        if (!candles || candles.length < 40) continue;
+        const { candles, latestPrice, source: src15 } = k15Res;
+        if (!candles || candles.length < 45) continue;
+        // Never emit live Telegram signals from synthetic fallback candles!
+        if (typeof src15 === 'string' && src15.includes('synthetic')) continue;
+        if (klines1h.candles.length < 35 || (typeof klines1h.source === 'string' && klines1h.source.includes('synthetic'))) {
+          continue;
+        }
 
         const riskCfg = this.getEffectiveRiskSettings();
         const signal = generate1MinuteSignal(
@@ -1079,21 +1140,25 @@ class Telegram247Service {
         const direction: 'LONG' | 'SHORT' = signal.type.includes('BUY') ? 'LONG' : 'SHORT';
         const expectedTrend = direction === 'LONG' ? 'BULLISH' : 'BEARISH';
 
-        // 4. Strict opposite-direction flip protection (zero confluence bypass)
-        if (postSl && postSl.failedDirection !== direction && now - postSl.timestamp < 90 * 60 * 1000) {
+        // 4. USD & Crypto Correlation Conflict Guard + Max Active Cap
+        if (this.hasCorrelatedConflict(symbol, direction)) continue;
+
+        // 5. Strict opposite-direction flip protection (zero confluence bypass)
+        if (postSl && postSl.failedDirection !== direction && now - postSl.timestamp < 120 * 60 * 1000) {
           continue;
         }
-        if (lastSym && lastSym.direction !== direction && now - lastSym.timestamp < 60 * 60 * 1000) {
+        if (lastSym && lastSym.direction !== direction && now - lastSym.timestamp < 90 * 60 * 1000) {
           continue;
         }
 
         const cooldownKey = `${symbol}:${direction}`;
         const lastSentAt = this.signalCooldowns.get(cooldownKey) || 0;
-        if (now - lastSentAt < 30 * 60 * 1000) continue;
+        if (now - lastSentAt < 60 * 60 * 1000) continue;
 
-        // 5. Real 5M Cross-Timeframe Verification (strictly requires 5m alignment, zero confluence bypass)
+        // 6. Real 5M Cross-Timeframe Verification (strictly requires real 5m alignment, zero confluence bypass)
         try {
           const klines5m = await this.deps.fetchKlines(symbol, '5m', 60);
+          if (typeof klines5m.source === 'string' && klines5m.source.includes('synthetic')) continue;
           if (klines5m.candles && klines5m.candles.length >= 30) {
             const sig5m = generate1MinuteSignal(
               klines5m.candles,
@@ -1103,15 +1168,19 @@ class Telegram247Service {
               '5m',
               { candles15m: candles, candles1h: klines1h.candles }
             );
+            const lastClosed5m = klines5m.candles[klines5m.candles.length - 2];
+            const candle5mOpposing =
+              (direction === 'LONG' && lastClosed5m.close < lastClosed5m.open) ||
+              (direction === 'SHORT' && lastClosed5m.close > lastClosed5m.open);
             const opposing5m =
               (direction === 'LONG' && (sig5m.type.includes('SELL') || sig5m.multiTimeframeStatus.tf1m === 'BEARISH')) ||
               (direction === 'SHORT' && (sig5m.type.includes('BUY') || sig5m.multiTimeframeStatus.tf1m === 'BULLISH'));
-            if (opposing5m || sig5m.multiTimeframeStatus.tf1m !== expectedTrend) {
+            if (opposing5m || candle5mOpposing || sig5m.multiTimeframeStatus.tf1m !== expectedTrend) {
               continue;
             }
           }
         } catch {
-          // Proceed with 15m + 1h checks if secondary 5m fetch fails
+          continue;
         }
 
         this.signalCooldowns.set(cooldownKey, now);
@@ -1310,10 +1379,16 @@ class Telegram247Service {
 
   private isWalletClusterQualified(cluster: WalletClusterSnapshot, minWallets: number): boolean {
     if (cluster.dominantCount < minWallets) return false;
-    if (cluster.dominantTotalUsd < 50_000) return false;
-    if (cluster.dominancePct < 62) return false;
-    // Strict net consensus: dominant wallet count must exceed opposing count by >= 1.5x and at least +2 wallets
-    if (cluster.dominantCount < Math.max(cluster.opposingCount * 1.5, cluster.opposingCount + 2)) {
+    if (cluster.dominantTotalUsd < 150_000) return false;
+    if (cluster.dominancePct < 70) return false;
+    // Strict net consensus: dominant wallet count must exceed opposing count by >= 2x and at least +2 wallets
+    if (cluster.dominantCount < Math.max(cluster.opposingCount * 2, cluster.opposingCount + 2)) {
+      return false;
+    }
+    // Block underwater / short-squeezed whales: majority must currently be in profit with positive net unrealized PnL
+    const inProfit = cluster.inProfitWalletCount ?? cluster.sampleWallets.filter(w => w.unrealizedPnlUsd > 0).length;
+    const netUnrealized = cluster.dominantUnrealizedPnlUsd ?? cluster.sampleWallets.reduce((a, w) => a + w.unrealizedPnlUsd, 0);
+    if (netUnrealized < 0 || inProfit < Math.ceil(cluster.dominantCount * 0.5)) {
       return false;
     }
     return true;
@@ -1339,87 +1414,135 @@ class Telegram247Service {
 
     if (!options.skipPostSl) {
       const postSl = this.postSlLocks.get(symbol);
-      if (postSl && now - postSl.timestamp < 45 * 60 * 1000) return null;
+      if (postSl && now - postSl.timestamp < 90 * 60 * 1000) return null;
     }
 
     const cdKey = `${symbol}:${direction}`;
     if (!options.skipCooldown) {
       const lastAlertAt = this.walletClusterCooldowns.get(cdKey) || 0;
-      if (now - lastAlertAt < 90 * 60 * 1000) return null;
+      if (now - lastAlertAt < 180 * 60 * 1000) return null;
     }
 
-    // Fetch REAL 15m + 5m exchange candles, falling back to Hyperliquid candleSnapshot for HL-native coins (e.g. HYPE)
-    const [k15, k5] = await Promise.all([
+    // Fetch REAL 15m + 5m + 1h exchange candles, falling back to Hyperliquid candleSnapshot for HL-native coins (e.g. HYPE)
+    const [k15, k5, k1h] = await Promise.all([
       this.deps.fetchKlines(symbol, '15m', 100).catch(() => null),
       this.deps.fetchKlines(symbol, '5m', 60).catch(() => null),
+      this.deps.fetchKlines(symbol, '1h', 80).catch(() => null),
     ]);
 
     let candles15m: Candle[] =
-      k15 && k15.candles && k15.candles.length >= 30 && k15.source !== 'synthetic_live'
+      k15 && k15.candles && k15.candles.length >= 35 && !String(k15.source || '').includes('synthetic')
         ? k15.candles
         : [];
     let latest15mPrice = candles15m.length > 0 ? (k15?.latestPrice || candles15m[candles15m.length - 1].close) : 0;
 
-    if (candles15m.length < 30) {
+    if (candles15m.length < 35) {
       const hl15 = await walletClusterScanner.fetchHyperliquidCandles(cluster.coin || symbol, '15m', 100);
-      if (hl15.length >= 25) {
+      if (hl15.length >= 35) {
         candles15m = hl15;
         latest15mPrice = scan.midsMap[symbol] || hl15[hl15.length - 1].close;
       }
     }
 
-    if (candles15m.length < 25) return null;
+    if (candles15m.length < 35) return null;
 
     let candles5m: Candle[] =
-      k5 && k5.candles && k5.candles.length >= 25 && k5.source !== 'synthetic_live'
+      k5 && k5.candles && k5.candles.length >= 25 && !String(k5.source || '').includes('synthetic')
         ? k5.candles
         : [];
     if (candles5m.length < 25) {
       const hl5 = await walletClusterScanner.fetchHyperliquidCandles(cluster.coin || symbol, '5m', 60);
-      if (hl5.length >= 20) {
+      if (hl5.length >= 25) {
         candles5m = hl5;
       }
     }
 
-    const ind15 = computeAllIndicators(candles15m);
-    const ind5 = candles5m.length >= 20 ? computeAllIndicators(candles5m) : ind15;
+    let candles1h: Candle[] =
+      k1h && k1h.candles && k1h.candles.length >= 35 && !String(k1h.source || '').includes('synthetic')
+        ? k1h.candles
+        : [];
+    if (candles1h.length < 35) {
+      const hl1h = await walletClusterScanner.fetchHyperliquidCandles(cluster.coin || symbol, '1h', 80);
+      if (hl1h.length >= 35) {
+        candles1h = hl1h;
+      }
+    }
+
+    const closed15m = candles15m.slice(0, -1);
+    const lastClosed15m = closed15m[closed15m.length - 1];
+    const ind15 = computeAllIndicators(closed15m);
+    const adx15 = calculateADX(closed15m, 14);
+    const chop15 = calculateChoppiness(closed15m, 14);
+    const ind5 = candles5m.length >= 25 ? computeAllIndicators(candles5m.slice(0, -1)) : ind15;
+    const ind1h = candles1h.length >= 35 ? computeAllIndicators(candles1h.slice(0, -1)) : null;
 
     const currentPrice = scan.midsMap[symbol] || latest15mPrice || candles15m[candles15m.length - 1].close;
     if (!Number.isFinite(currentPrice) || currentPrice <= 0) return null;
 
-    const trend15 = ind15.ema9 > ind15.ema21 ? 'BULLISH' : 'BEARISH';
+    const trend15 = ind15.ema9 > ind15.ema21 && currentPrice > ind15.ema50
+      ? 'BULLISH'
+      : ind15.ema9 < ind15.ema21 && currentPrice < ind15.ema50
+        ? 'BEARISH'
+        : 'NEUTRAL';
     const trend5 = ind5.ema9 > ind5.ema21 ? 'BULLISH' : 'BEARISH';
+    const trend1h = ind1h
+      ? (ind1h.ema9 > ind1h.ema21 && currentPrice > ind1h.ema50
+          ? 'BULLISH'
+          : ind1h.ema9 < ind1h.ema21 && currentPrice < ind1h.ema50
+            ? 'BEARISH'
+            : 'NEUTRAL')
+      : 'NEUTRAL';
     const expectedTrend = direction === 'LONG' ? 'BULLISH' : 'BEARISH';
 
-    // Anti-chase & trend alignment guard
+    // Anti-chase & anti-squeeze guard (don't chase late moves OR short into a short-squeeze against trapped whales)
     const entryDeviationPct = cluster.avgEntryPx > 0
       ? ((currentPrice - cluster.avgEntryPx) / cluster.avgEntryPx) * 100
       : 0;
-    const chasedTooFar = direction === 'LONG' ? entryDeviationPct > 4.5 : entryDeviationPct < -4.5;
+    const chasedTooFar = direction === 'LONG' ? entryDeviationPct > 3.2 : entryDeviationPct < -3.2;
+    const squeezedAgainstWhales = direction === 'LONG' ? entryDeviationPct < -1.8 : entryDeviationPct > 1.8;
 
-    let chartAligned = !chasedTooFar;
+    // Require BOTH 5m AND 15m aligned + 1H NOT opposing + trending ADX/Chop + closed 15m candle confirming direction
+    const closedCandleConfirms = direction === 'LONG'
+      ? (lastClosed15m.close > lastClosed15m.open && currentPrice >= lastClosed15m.open)
+      : (lastClosed15m.close < lastClosed15m.open && currentPrice <= lastClosed15m.open);
+    const isTrending15m = adx15.adx >= 20 && adx15.adx <= 52 && chop15 <= 56;
+    const is1hAligned = !ind1h || trend1h === expectedTrend;
+
+    let chartAligned =
+      !chasedTooFar &&
+      !squeezedAgainstWhales &&
+      isTrending15m &&
+      closedCandleConfirms &&
+      trend15 === expectedTrend &&
+      trend5 === expectedTrend &&
+      is1hAligned;
+
     if (direction === 'LONG') {
-      if (ind15.rsi > 74 || (trend15 === 'BEARISH' && trend5 === 'BEARISH')) chartAligned = false;
-      if (trend15 !== expectedTrend && trend5 !== expectedTrend) chartAligned = false;
+      if (ind15.rsi > 69 || ind15.macd.histogram <= 0) chartAligned = false;
     } else {
-      if (ind15.rsi < 26 || (trend15 === 'BULLISH' && trend5 === 'BULLISH')) chartAligned = false;
-      if (trend15 !== expectedTrend && trend5 !== expectedTrend) chartAligned = false;
+      if (ind15.rsi < 31 || ind15.macd.histogram >= 0) chartAligned = false;
     }
 
     if (this.settings.walletRequireTrendAlign && !chartAligned && !options.bypassTrendFilter) {
       return null;
     }
 
-    // Compute precision ATR-based Entry, SL, TP1 (1.2R), TP2 (2.05R)
-    const atr = Math.max(ind15.atr || currentPrice * 0.003, currentPrice * 0.0025);
-    const slDist = Math.min(currentPrice * 0.025, Math.max(atr * 1.75, currentPrice * 0.004));
+    // Compute realistic anti-wick swing Stop-Loss for wallet-cluster signals + high-probability 1.05R TP1 / 2.0R TP2
+    const atr = Math.max(ind15.atr || currentPrice * 0.004, currentPrice * 0.003);
+    const recentLow12 = Math.min(...closed15m.slice(-12).map(c => c.low));
+    const recentHigh12 = Math.max(...closed15m.slice(-12).map(c => c.high));
+    const structDist = direction === 'LONG'
+      ? Math.max(0, currentPrice - recentLow12) + atr * 0.55
+      : Math.max(0, recentHigh12 - currentPrice) + atr * 0.55;
+    const slFloor = Math.max(atr * 2.35, currentPrice * 0.0085);
+    const slDist = Math.min(currentPrice * 0.032, Math.max(structDist, slFloor));
     const decimals = symbol === 'XAUUSD' ? 2 : currentPrice < 5 ? 4 : 2;
     const roundP = (v: number) => Number(v.toFixed(decimals));
 
     const entryPrice = roundP(currentPrice);
     const stopLoss = roundP(direction === 'LONG' ? entryPrice - slDist : entryPrice + slDist);
-    const tp1 = roundP(direction === 'LONG' ? entryPrice + slDist * 1.2 : entryPrice - slDist * 1.2);
-    const tp2 = roundP(direction === 'LONG' ? entryPrice + slDist * 2.05 : entryPrice - slDist * 2.05);
+    const tp1 = roundP(direction === 'LONG' ? entryPrice + slDist * 1.05 : entryPrice - slDist * 1.05);
+    const tp2 = roundP(direction === 'LONG' ? entryPrice + slDist * 2.0 : entryPrice - slDist * 2.0);
 
     const metrics = calculatePositionMetrics({
       pair: symbol,
@@ -1433,8 +1556,8 @@ class Telegram247Service {
     });
 
     const confidenceScore = Math.min(
-      94,
-      Math.round(74 + Math.min(10, cluster.dominantCount - minWallets) * 2 + (cluster.dominancePct - 60) * 0.25)
+      95,
+      Math.round(78 + Math.min(8, cluster.dominantCount - minWallets) * 2 + (cluster.dominancePct - 65) * 0.25)
     );
 
     const syntheticSignal: ScalpSignal = {
@@ -1450,14 +1573,14 @@ class Telegram247Service {
       tp1,
       tp2,
       tp3: tp2,
-      riskRewardRatio: 1.2,
+      riskRewardRatio: 1.05,
       confluenceScore: confidenceScore,
       confluenceFactors: [],
       multiTimeframeStatus: {
         tf1m: trend5,
         tf5m: trend5,
         tf15m: trend15,
-        aligned: trend5 === expectedTrend && trend15 === expectedTrend,
+        aligned: trend5 === expectedTrend && trend15 === expectedTrend && is1hAligned,
       },
       newsFilterStatus: { safeToTrade: true, sentimentScore: 0 },
       capitalRiskAdvice: {
@@ -1487,16 +1610,18 @@ class Telegram247Service {
       .join('\n');
 
     const chartStatusBadge = chartAligned
-      ? '✅ هم‌راستا با چارت 5M/15M'
-      : chasedTooFar
-        ? '⚠️ هشدار: قیمت از میانگین ورود نهنگ‌ها فاصله گرفته است'
-        : '⚠️ هشدار: چارت کوتاه‌مدت 5M/15M هنوز کاملاً هم‌راستا نیست';
+      ? '✅ هم‌راستا با چارت 5M/15M/1H و ADX'
+      : squeezedAgainstWhales
+        ? '⚠️ هشدار: قیمت خلاف پوزیشن کیف پول‌ها حرکت کرده (احتمال اسکوئیز)'
+        : chasedTooFar
+          ? '⚠️ هشدار: قیمت از میانگین ورود نهنگ‌ها فاصله گرفته است'
+          : '⚠️ هشدار: چارت 5M/15M/1H هنوز کاملاً هم‌راستا نیست';
 
     const html = [
       `${headerEmoji} <b>${options.forceBanner ? '📢 ارسال مجدد ' : ''}سیگنال اجماع کیف پول‌های برتر — ${escapeHtml(symbol)} (${dirFa})</b>`,
       `🔎 تاییدشده از بین <b>${scan.scannedWalletsCount} کیف پول سودده Hyperliquid</b> | ${chartStatusBadge}`,
       '',
-      `👥 <b>تعداد کیف پول هم‌جهت:</b> <b>${cluster.dominantCount} کیف پول ${direction === 'LONG' ? 'خریدار' : 'فروشنده'}</b> (مخالف: ${cluster.opposingCount}) | اجماع سرمایه: <b>${cluster.dominancePct}%</b>`,
+      `👥 <b>تعداد کیف پول هم‌جهت:</b> <b>${cluster.dominantCount} کیف پول ${direction === 'LONG' ? 'خریدار' : 'فروشنده'}</b> (${cluster.inProfitWalletCount ?? cluster.dominantCount} در سود | مخالف: ${cluster.opposingCount}) | اجماع سرمایه: <b>${cluster.dominancePct}%</b>`,
       `💵 <b>حجم کل پوزیشن کیف پول‌ها:</b> <code>${usdFormatted}</code> | میانگین ورود نهنگ‌ها: <code>${formatSymbolDisplayPrice(symbol, cluster.avgEntryPx || entryPrice)}</code>`,
       '',
       `🎯 <b>نقطه ورود پیشنهادی:</b> <code>${formatSymbolDisplayPrice(symbol, entryPrice)}</code>`,
@@ -1505,7 +1630,7 @@ class Telegram247Service {
       `🏆 <b>تارگت ۲ (TP2):</b> <code>${formatSymbolDisplayPrice(symbol, tp2)}</code> (سود: <code>+${metrics.tp2AccountProfitPct}%</code> بالانس | با اهرم: <code>+${metrics.tp2MarginRoiPct}%</code>)`,
       '',
       `⚖️ <b>حجم معامله (Lot):</b> <code>${escapeHtml(metrics.formattedVolume)}</code> | ⚡ <b>اهرم:</b> <code>1:${metrics.leverage}</code> (مارجین: <code>$${metrics.requiredMarginUsd}</code>)`,
-      `🧭 <b>روند چارت:</b> 5M: <code>${trend5}</code> | 15M: <code>${trend15}</code> | RSI: <code>${ind15.rsi.toFixed(1)}</code>`,
+      `🧭 <b>روند چارت:</b> 5M: <code>${trend5}</code> | 15M: <code>${trend15}</code> | 1H: <code>${trend1h}</code> | ADX: <code>${adx15.adx}</code> | RSI: <code>${ind15.rsi.toFixed(1)}</code>`,
       '',
       `<b>نمونه کیف پول‌های فعال روی این پوزیشن:</b>`,
       walletLinks,
@@ -1534,6 +1659,8 @@ class Telegram247Service {
         // Only skip opposite-direction active trades; allow same-direction wallet consensus alerts!
         const existingActive = this.hasActiveSignalOnSymbol(cluster.symbol);
         if (existingActive && existingActive.direction !== cluster.dominantSide) continue;
+        // Enforce correlation & concurrent crypto position cap so a single squeeze can't stop out 3+ wallet trades at once
+        if (!existingActive && this.hasCorrelatedConflict(cluster.symbol, cluster.dominantSide)) continue;
 
         const evaluated = await this.evaluateAndFormatWalletCluster(cluster, scan, {
           bypassTrendFilter: false,
@@ -1661,11 +1788,16 @@ class Telegram247Service {
       for (const symbol of this.settings.scanPairs) {
         if (this.hasActiveSignalOnSymbol(symbol)) continue;
         try {
-          const [{ candles, latestPrice }, klines1h] = await Promise.all([
+          const [k15Res, klines1h] = await Promise.all([
             this.deps.fetchKlines(symbol, '15m', 120),
-            this.deps.fetchKlines(symbol, '1h', 100).catch(() => ({ candles: [] as Candle[] })),
+            this.deps.fetchKlines(symbol, '1h', 100).catch(() => ({ candles: [] as Candle[], source: 'err' })),
           ]);
-          if (!candles || candles.length < 40) continue;
+          const { candles, latestPrice, source: src15 } = k15Res;
+          if (!candles || candles.length < 45) continue;
+          if (typeof src15 === 'string' && src15.includes('synthetic')) continue;
+          if (klines1h.candles.length < 35 || (typeof klines1h.source === 'string' && klines1h.source.includes('synthetic'))) {
+            continue;
+          }
 
           const signal = generate1MinuteSignal(
             candles,
@@ -1679,9 +1811,11 @@ class Telegram247Service {
 
           const direction: 'LONG' | 'SHORT' = signal.type.includes('BUY') ? 'LONG' : 'SHORT';
           const expectedTrend = direction === 'LONG' ? 'BULLISH' : 'BEARISH';
+          if (this.hasCorrelatedConflict(symbol, direction)) continue;
 
           try {
             const klines5m = await this.deps.fetchKlines(symbol, '5m', 60);
+            if (typeof klines5m.source === 'string' && klines5m.source.includes('synthetic')) continue;
             if (klines5m.candles && klines5m.candles.length >= 30) {
               const sig5m = generate1MinuteSignal(
                 klines5m.candles,
@@ -1691,13 +1825,17 @@ class Telegram247Service {
                 '5m',
                 { candles15m: candles, candles1h: klines1h.candles }
               );
+              const lastClosed5m = klines5m.candles[klines5m.candles.length - 2];
+              const candle5mOpposing =
+                (direction === 'LONG' && lastClosed5m.close < lastClosed5m.open) ||
+                (direction === 'SHORT' && lastClosed5m.close > lastClosed5m.open);
               const opposing5m =
                 (direction === 'LONG' && (sig5m.type.includes('SELL') || sig5m.multiTimeframeStatus.tf1m === 'BEARISH')) ||
                 (direction === 'SHORT' && (sig5m.type.includes('BUY') || sig5m.multiTimeframeStatus.tf1m === 'BULLISH'));
-              if (opposing5m || sig5m.multiTimeframeStatus.tf1m !== expectedTrend) continue;
+              if (opposing5m || candle5mOpposing || sig5m.multiTimeframeStatus.tf1m !== expectedTrend) continue;
             }
           } catch {
-            // Proceed if 5m fetch fails
+            continue;
           }
 
           this.signalCooldowns.set(`${symbol}:${direction}`, now);

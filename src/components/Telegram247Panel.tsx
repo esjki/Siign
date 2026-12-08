@@ -881,10 +881,10 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
           <div>
             <div className="flex items-center justify-between text-[11px] mb-1.5">
               <span className="text-[#94a3b8]">حداقل ضریب انطباق برای ارسال به تلگرام:</span>
-              <strong className="text-sky-300 font-mono">{status?.settings.minConfluence ?? 78}٪</strong>
+              <strong className="text-sky-300 font-mono">{status?.settings.minConfluence ?? 86}٪</strong>
             </div>
             <div className="grid grid-cols-4 gap-1.5 font-mono">
-              {[74, 78, 82, 86].map(score => (
+              {[82, 84, 86, 90].map(score => (
                 <button
                   key={score}
                   onClick={() => updateSettings({ minConfluence: score })}
@@ -894,7 +894,7 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
                       : 'bg-[#0e141f] border-[#222f42] text-[#94a3b8] hover:text-white'
                   }`}
                 >
-                  {score}٪{score === 78 ? ' ★' : ''}
+                  {score}٪{score === 86 ? ' ★' : ''}
                 </button>
               ))}
             </div>
