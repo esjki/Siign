@@ -88,6 +88,21 @@ export interface TelegramStatusResponse {
   };
   allowedPairs: string[];
   activeTrackedSignals: TelegramTrackedSignal[];
+  aiBrain?: {
+    modelName: string;
+    active: boolean;
+    totalApproved: number;
+    totalVetoed: number;
+    learnedLessonsCount: number;
+    lastDecision: {
+      symbol: string;
+      direction: 'LONG' | 'SHORT';
+      approved: boolean;
+      aiConfidence: number;
+      reasonFa: string;
+      timestamp: number;
+    } | null;
+  };
   walletClusters?: {
     scannedWalletsCount: number;
     scannedAt: number;
@@ -767,7 +782,7 @@ export const Telegram247Panel: React.FC<Telegram247PanelProps> = ({
             </div>
 
             <label className="flex items-center justify-between pt-1 border-t border-[#1e2a3b] cursor-pointer text-[11px]">
-              <span className="text-[#cbd5e1]">شرط تاییدیه روند تکنیکال 5M/15M (جلوگیری از ورود اشتباه/دیرهنگام):</span>
+              <span className="text-[#cbd5e1]">شرط تاییدیه روند 5M/15M/1H و مدل فکری ضدضرر:</span>
               <input
                 type="checkbox"
                 checked={status?.settings.walletRequireTrendAlign ?? true}

@@ -4,6 +4,7 @@ import { Candle, MarketNewsItem, RiskManagementSettings, ScalpSignal } from '../
 import { generate1MinuteSignal, calculatePositionMetrics } from '../src/utils/signalEngine';
 import { computeAllIndicators, calculateADX, calculateChoppiness } from '../src/utils/indicators';
 import { walletClusterScanner, WalletClusterSnapshot, WalletClusterScanSummary } from './walletClusterScanner';
+import { aiSignalBrain, SignalOutcomeLesson } from './aiSignalBrain';
 
 export interface TelegramScannerSettings {
   autoSignalBroadcast: boolean;
@@ -109,6 +110,7 @@ interface PersistedTelegramState {
   settings: TelegramScannerSettings;
   lastUpdateOffset: number;
   trackedSignals?: TrackedTelegramSignal[];
+  outcomeLessons?: SignalOutcomeLesson[];
 }
 
 function escapeHtml(text: string | number | undefined | null): string {
@@ -179,6 +181,7 @@ class Telegram247Service {
   };
 
   private trackedSignals: TrackedTelegramSignal[] = [];
+  private outcomeLessons: SignalOutcomeLesson[] = [];
   private signalCooldowns = new Map<string, number>();
   private walletClusterCooldowns = new Map<string, number>();
   private symbolCooldowns = new Map<string, { timestamp: number; direction: 'LONG' | 'SHORT' }>();
@@ -268,6 +271,9 @@ class Telegram247Service {
       if (Array.isArray(parsed.trackedSignals)) {
         this.trackedSignals = parsed.trackedSignals.slice(0, 20);
       }
+      if (Array.isArray(parsed.outcomeLessons)) {
+        this.outcomeLessons = parsed.outcomeLessons.slice(0, 30);
+      }
       if (typeof parsed.lastUpdateOffset === 'number' && Number.isFinite(parsed.lastUpdateOffset)) {
         this.lastUpdateOffset = parsed.lastUpdateOffset;
       }
@@ -283,10 +289,41 @@ class Telegram247Service {
         settings: this.settings,
         lastUpdateOffset: this.lastUpdateOffset,
         trackedSignals: this.trackedSignals.slice(0, 20),
+        outcomeLessons: this.outcomeLessons.slice(0, 30),
       };
       fs.writeFileSync(STATE_FILE_PATH, JSON.stringify(payload, null, 2), 'utf8');
     } catch {
       // Ignore write failures in read-only filesystems
+    }
+  }
+
+  private recordOutcomeLesson(
+    item: TrackedTelegramSignal,
+    outcome: 'TP2_HIT' | 'BREAKEVEN_EXIT' | 'SL_HIT'
+  ) {
+    const durationMinutes = Math.max(1, Math.round((Date.now() - item.openedAt) / 60000));
+    const lessonFa =
+      outcome === 'SL_HIT'
+        ? `سیگنال ${item.direction} روی ${item.symbol} (انطباق ${item.confluenceScore}٪) طی ${durationMinutes} دقیقه به SL خورد — از تکرار ورود مشابه بدون تایید ساختار بالاتر پرهیز شود.`
+        : outcome === 'TP2_HIT'
+          ? `سیگنال ${item.direction} روی ${item.symbol} (انطباق ${item.confluenceScore}٪) طی ${durationMinutes} دقیقه کامل به TP2 رسید — الگوی موفق.`
+          : `سیگنال ${item.direction} روی ${item.symbol} TP1 را زد و ریسک‌فری بسته شد (${durationMinutes} دقیقه).`;
+    this.outcomeLessons.unshift({
+      id: item.id,
+      symbol: item.symbol,
+      direction: item.direction,
+      signalType: item.signalType,
+      outcome,
+      confluenceScore: item.confluenceScore,
+      entryPrice: item.entryPrice,
+      stopLoss: item.stopLoss,
+      tp1: item.tp1,
+      durationMinutes,
+      lessonFa,
+      recordedAt: Date.now(),
+    });
+    if (this.outcomeLessons.length > 30) {
+      this.outcomeLessons = this.outcomeLessons.slice(0, 30);
     }
   }
 
@@ -1109,9 +1146,9 @@ class Telegram247Service {
         const lastSym = this.symbolCooldowns.get(symbol);
         if (lastSym && now - lastSym.timestamp < 30 * 60 * 1000) continue;
 
-        // 3. Post-SL Anti-Revenge Lock: after a Stop-Loss, wait 90m before ANY re-entry on this symbol
+        // 3. Post-SL Anti-Revenge Lock: after a Stop-Loss, wait 120m before ANY re-entry on this symbol
         const postSl = this.postSlLocks.get(symbol);
-        if (postSl && now - postSl.timestamp < 90 * 60 * 1000) continue;
+        if (postSl && now - postSl.timestamp < 120 * 60 * 1000) continue;
 
         // Fetch 15m primary candles + 1h macro structure in parallel
         const [k15Res, klines1h] = await Promise.all([
@@ -1123,6 +1160,12 @@ class Telegram247Service {
         // Never emit live Telegram signals from synthetic fallback candles!
         if (typeof src15 === 'string' && src15.includes('synthetic')) continue;
         if (klines1h.candles.length < 35 || (typeof klines1h.source === 'string' && klines1h.source.includes('synthetic'))) {
+          continue;
+        }
+
+        // Prevent 0:15 opening-candle wick fakeouts: require current 15m bar to be at least 3 minutes developed
+        const latestBar15 = candles[candles.length - 1];
+        if (latestBar15?.time && latestBar15.time <= now && (now - latestBar15.time) < 3 * 60 * 1000) {
           continue;
         }
 
@@ -1144,7 +1187,7 @@ class Telegram247Service {
         if (this.hasCorrelatedConflict(symbol, direction)) continue;
 
         // 5. Strict opposite-direction flip protection (zero confluence bypass)
-        if (postSl && postSl.failedDirection !== direction && now - postSl.timestamp < 120 * 60 * 1000) {
+        if (postSl && postSl.failedDirection !== direction && now - postSl.timestamp < 150 * 60 * 1000) {
           continue;
         }
         if (lastSym && lastSym.direction !== direction && now - lastSym.timestamp < 90 * 60 * 1000) {
@@ -1156,19 +1199,21 @@ class Telegram247Service {
         if (now - lastSentAt < 60 * 60 * 1000) continue;
 
         // 6. Real 5M Cross-Timeframe Verification (strictly requires real 5m alignment, zero confluence bypass)
+        let candles5mList: Candle[] = [];
         try {
           const klines5m = await this.deps.fetchKlines(symbol, '5m', 60);
           if (typeof klines5m.source === 'string' && klines5m.source.includes('synthetic')) continue;
-          if (klines5m.candles && klines5m.candles.length >= 30) {
+          candles5mList = klines5m.candles || [];
+          if (candles5mList.length >= 30) {
             const sig5m = generate1MinuteSignal(
-              klines5m.candles,
+              candles5mList,
               symbol,
               riskCfg,
               news,
               '5m',
               { candles15m: candles, candles1h: klines1h.candles }
             );
-            const lastClosed5m = klines5m.candles[klines5m.candles.length - 2];
+            const lastClosed5m = candles5mList[candles5mList.length - 2];
             const candle5mOpposing =
               (direction === 'LONG' && lastClosed5m.close < lastClosed5m.open) ||
               (direction === 'SHORT' && lastClosed5m.close > lastClosed5m.open);
@@ -1181,6 +1226,44 @@ class Telegram247Service {
           }
         } catch {
           continue;
+        }
+
+        // 7. Layer-2 Deep Thinking Verification (Gemini 4 Hydrogen XHIGH + Adaptive Outcome Lessons)
+        const aiAudit = await aiSignalBrain.verifyCandidateSignalWithThinking({
+          symbol,
+          direction,
+          signal,
+          candles15m: candles,
+          candles1h: klines1h.candles,
+          candles5m: candles5mList,
+          recentLessons: this.outcomeLessons,
+        });
+
+        if (!aiAudit.approved) {
+          // Hold 15m before re-evaluating identical symbol/direction after an AI veto
+          this.signalCooldowns.set(cooldownKey, now - 45 * 60 * 1000);
+          this.pushLog({
+            kind: 'SIGNAL',
+            symbol,
+            summaryFa: `🧠 فیلتر فکری Gemini 4 سیگنال ${direction} روی ${symbol} را رد کرد (${aiAudit.aiConfidence}٪): ${aiAudit.rejectionReasonFa}`,
+            deliveredCount: 0,
+            status: 'SKIPPED',
+          });
+          continue;
+        }
+
+        if (typeof aiAudit.calibratedTp1 === 'number' && Number.isFinite(aiAudit.calibratedTp1)) {
+          const dec = FOREX_3_DECIMALS.has(symbol) ? 3 : FOREX_5_DECIMALS.has(symbol) ? 5 : signal.entryPrice < 5 ? 4 : 2;
+          signal.tp1 = Number(aiAudit.calibratedTp1.toFixed(dec));
+          const slD = Math.abs(signal.entryPrice - signal.stopLoss);
+          if (slD > 0) {
+            signal.riskRewardRatio = Number((Math.abs(signal.tp1 - signal.entryPrice) / slD).toFixed(2));
+          }
+        }
+
+        if (aiAudit.usedAiModel) {
+          signal.confluenceScore = Math.max(signal.confluenceScore, Math.min(98, aiAudit.aiConfidence));
+          signal.aiAnalysisPersian = `🧠 تاییدیه مدل فکری Gemini 4 (${aiAudit.aiConfidence}٪ | ${aiAudit.setupPatternFa}): ${aiAudit.reasoningFa}`;
         }
 
         this.signalCooldowns.set(cooldownKey, now);
@@ -1196,7 +1279,7 @@ class Telegram247Service {
         this.pushLog({
           kind: 'SIGNAL',
           symbol,
-          summaryFa: `سیگنال ۲۴ ساعته ${signal.type} روی ${symbol} (${signal.confluenceScore}%) شناسایی شد.`,
+          summaryFa: `سیگنال ۲۴ ساعته ${signal.type} روی ${symbol} (${signal.confluenceScore}%) شناسایی و تایید شد.`,
           deliveredCount: delivered,
           status: hasBot ? (delivered > 0 ? 'SENT' : 'ERROR') : 'SKIPPED',
         });
@@ -1273,6 +1356,7 @@ class Telegram247Service {
       if ((isLong && livePrice >= item.tp2) || (!isLong && livePrice <= item.tp2)) {
         item.status = 'TP2_HIT';
         stateChanged = true;
+        this.recordOutcomeLesson(item, 'TP2_HIT');
         const stats = this.buildOutcomeStats(item, item.tp2);
         const msg = [
           `🏆 <b>تارگت نهایی (TP2) زده شد — ${escapeHtml(sym)}</b>`,
@@ -1325,6 +1409,7 @@ class Telegram247Service {
         if ((isLong && livePrice <= item.entryPrice) || (!isLong && livePrice >= item.entryPrice)) {
           item.status = 'BREAKEVEN_EXIT';
           stateChanged = true;
+          this.recordOutcomeLesson(item, 'BREAKEVEN_EXIT');
           const lev = item.leverage || this.settings.leverage;
           const vol = item.formattedVolume || `${item.lotSize || 0.01} Lot`;
           const msg = [
@@ -1345,6 +1430,7 @@ class Telegram247Service {
       } else if ((isLong && livePrice <= item.stopLoss) || (!isLong && livePrice >= item.stopLoss)) {
         item.status = 'SL_HIT';
         stateChanged = true;
+        this.recordOutcomeLesson(item, 'SL_HIT');
         // Engage anti-revenge / anti-flip cooldown lock on this symbol after SL
         this.postSlLocks.set(sym, {
           timestamp: Date.now(),
@@ -1359,7 +1445,7 @@ class Telegram247Service {
           `• ⚖️ حجم (Lot): <code>${escapeHtml(stats.formattedVolume)}</code> | ⚡ اهرم: <code>1:${stats.leverage}</code>`,
           `• 📉 <b>درصد ضرر:</b> <b>${stats.accountPnlText} بالانس</b> (<code>${stats.pnlUsdText}</code> | با اهرم روی مارجین: <b>${stats.marginRoiText}</b> | حرکت قیمت: <code>${stats.priceMoveText}</code>)`,
           `• مدت معامله: ${elapsedFa}`,
-          '🛡️ <i>معامله با حد ضرر بسته شد و قفل ضدضرر و جلوگیری از معکوس‌گیری فوری روی این نماد فعال گردید.</i>',
+          '🛡️ <i>معامله با حد ضرر بسته شد و درس آن در حافظه مدل فکری ثبت گردید؛ قفل ضدضرر فعال شد.</i>',
         ].join('\n');
         const delivered = await this.broadcastHtml(msg);
         this.pushLog({
@@ -1669,6 +1755,46 @@ class Telegram247Service {
         });
         if (!evaluated) continue;
 
+        // Verify wallet-cluster trade with Gemini 4 Thinking Gatekeeper as well
+        const [hl15, hl1h, hl5] = await Promise.all([
+          walletClusterScanner.fetchHyperliquidCandles(cluster.coin || cluster.symbol, '15m', 100).catch(() => [] as Candle[]),
+          walletClusterScanner.fetchHyperliquidCandles(cluster.coin || cluster.symbol, '1h', 80).catch(() => [] as Candle[]),
+          walletClusterScanner.fetchHyperliquidCandles(cluster.coin || cluster.symbol, '5m', 60).catch(() => [] as Candle[]),
+        ]);
+        if (hl15.length >= 35 && hl1h.length >= 35) {
+          const aiAudit = await aiSignalBrain.verifyCandidateSignalWithThinking({
+            symbol: evaluated.symbol,
+            direction: evaluated.direction,
+            signal: evaluated.syntheticSignal,
+            candles15m: hl15,
+            candles1h: hl1h,
+            candles5m: hl5,
+            recentLessons: this.outcomeLessons,
+            walletContext: {
+              dominantCount: cluster.dominantCount,
+              opposingCount: cluster.opposingCount,
+              dominancePct: cluster.dominancePct,
+              dominantTotalUsd: cluster.dominantTotalUsd,
+              inProfitWalletCount: cluster.inProfitWalletCount ?? cluster.dominantCount,
+              avgEntryPx: cluster.avgEntryPx,
+            },
+          });
+          if (!aiAudit.approved) {
+            this.walletClusterCooldowns.set(`${evaluated.symbol}:${evaluated.direction}`, now - 150 * 60 * 1000);
+            this.pushLog({
+              kind: 'WHALE',
+              symbol: evaluated.symbol,
+              summaryFa: `🧠 فیلتر فکری Gemini 4 سیگنال کیف پول ${evaluated.symbol} را رد کرد: ${aiAudit.rejectionReasonFa}`,
+              deliveredCount: 0,
+              status: 'SKIPPED',
+            });
+            continue;
+          }
+          if (aiAudit.usedAiModel && aiAudit.reasoningFa) {
+            evaluated.html += `\n\n🧠 <b>ارزیابی مدل فکری Gemini 4 (${aiAudit.aiConfidence}٪):</b> <i>${escapeHtml(aiAudit.reasoningFa)}</i>`;
+          }
+        }
+
         if (!existingActive) {
           this.trackSignal(evaluated.syntheticSignal);
         }
@@ -1813,19 +1939,21 @@ class Telegram247Service {
           const expectedTrend = direction === 'LONG' ? 'BULLISH' : 'BEARISH';
           if (this.hasCorrelatedConflict(symbol, direction)) continue;
 
+          let candles5mList: Candle[] = [];
           try {
             const klines5m = await this.deps.fetchKlines(symbol, '5m', 60);
             if (typeof klines5m.source === 'string' && klines5m.source.includes('synthetic')) continue;
-            if (klines5m.candles && klines5m.candles.length >= 30) {
+            candles5mList = klines5m.candles || [];
+            if (candles5mList.length >= 30) {
               const sig5m = generate1MinuteSignal(
-                klines5m.candles,
+                candles5mList,
                 symbol,
                 riskCfg,
                 news,
                 '5m',
                 { candles15m: candles, candles1h: klines1h.candles }
               );
-              const lastClosed5m = klines5m.candles[klines5m.candles.length - 2];
+              const lastClosed5m = candles5mList[candles5mList.length - 2];
               const candle5mOpposing =
                 (direction === 'LONG' && lastClosed5m.close < lastClosed5m.open) ||
                 (direction === 'SHORT' && lastClosed5m.close > lastClosed5m.open);
@@ -1836,6 +1964,21 @@ class Telegram247Service {
             }
           } catch {
             continue;
+          }
+
+          const aiAudit = await aiSignalBrain.verifyCandidateSignalWithThinking({
+            symbol,
+            direction,
+            signal,
+            candles15m: candles,
+            candles1h: klines1h.candles,
+            candles5m: candles5mList,
+            recentLessons: this.outcomeLessons,
+          });
+          if (!aiAudit.approved) continue;
+          if (aiAudit.usedAiModel) {
+            signal.confluenceScore = Math.max(signal.confluenceScore, Math.min(98, aiAudit.aiConfidence));
+            signal.aiAnalysisPersian = `🧠 تاییدیه مدل فکری Gemini 4 (${aiAudit.aiConfidence}٪ | ${aiAudit.setupPatternFa}): ${aiAudit.reasoningFa}`;
           }
 
           this.signalCooldowns.set(`${symbol}:${direction}`, now);
@@ -1862,7 +2005,7 @@ class Telegram247Service {
 
       for (const cluster of qualifiedClusters) {
         const evaluated = await this.evaluateAndFormatWalletCluster(cluster, scan, {
-          bypassTrendFilter: true,
+          bypassTrendFilter: !this.settings.walletRequireTrendAlign,
           skipCooldown: true,
           skipPostSl: true,
           forceBanner: true,
@@ -2258,6 +2401,14 @@ class Telegram247Service {
         .filter(s => s.status === 'ACTIVE' || s.status === 'TP1_HIT')
         .slice(0, 8),
       recentTrackedSignals: this.trackedSignals.slice(0, 10),
+      aiBrain: {
+        modelName: 'gemini-4-hydrogen-xhigh',
+        active: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+        totalApproved: aiSignalBrain.totalApproved,
+        totalVetoed: aiSignalBrain.totalVetoed,
+        learnedLessonsCount: this.outcomeLessons.length,
+        lastDecision: aiSignalBrain.lastDecisionSummary,
+      },
       walletClusters: cachedWalletScan
         ? {
             scannedWalletsCount: cachedWalletScan.scannedWalletsCount,

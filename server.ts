@@ -1,7 +1,7 @@
 import express from 'express';
 import path from 'path';
 import dotenv from 'dotenv';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { telegram247Service } from './server/telegramBot';
 import { walletClusterScanner } from './server/walletClusterScanner';
 import type { Candle, MarketNewsItem } from './src/types';
@@ -4697,11 +4697,11 @@ app.post('/api/gemini/trader-consensus', async (req, res) => {
 پاسخ را بسیار تمیز، با فرمت خلاصه و بولت‌پوینت‌های جذاب بنویسید.`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.7-flash',
+      model: 'gemini-4-hydrogen',
       contents: prompt,
       config: {
         systemInstruction: 'You are an institutional order flow synthesizer analyzing elite traders positions, whale flow, and smart money biases.',
-        temperature: 0.3,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
       }
     });
 
@@ -4752,11 +4752,11 @@ app.post('/api/gemini/audit-signal', async (req, res) => {
 پاسخ را بسیار کاربردی، بدون شعار و با اصطلاحات استاندارد ترید بنویسید.`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.7-flash',
+      model: 'gemini-4-hydrogen',
       contents: prompt,
       config: {
         systemInstruction: 'You are an elite, highly conservative institutional quant trader and scalp analyst specializing in 1-minute orderflow, risk mitigation, and market news impact.',
-        temperature: 0.4,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
       },
     });
 
@@ -4800,8 +4800,11 @@ ${JSON.stringify(newsItems)}
 لطفاً پاسخ را به صورت خلاصه و در ۳ پاراگراف ساختاریافته به فارسی ارائه دهید.`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.7-flash',
+      model: 'gemini-4-hydrogen',
       contents: prompt,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+      },
     });
 
     return res.json({
@@ -4844,11 +4847,11 @@ RSI: ${indicators?.rsi?.toFixed(1)} | VWAP: ${indicators?.vwap?.toFixed(2)}
     ];
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.7-flash',
+      model: 'gemini-4-hydrogen',
       contents: contents,
       config: {
         systemInstruction: systemPrompt,
-        temperature: 0.5,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
       },
     });
 
