@@ -2,7 +2,7 @@ import express from 'express';
 import path from 'path';
 import dotenv from 'dotenv';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import { telegram247Service } from './server/telegramBot';
+import { telegram247Service, normalizeTradingSymbol } from './server/telegramBot';
 import { walletClusterScanner } from './server/walletClusterScanner';
 import type { Candle, MarketNewsItem } from './src/types';
 
@@ -760,7 +760,7 @@ async function fetchMarketKlines(
   ask?: number;
   spread?: number;
 }> {
-  const reqSymbol = (rawSymbol || 'XAUUSD').toUpperCase();
+  const reqSymbol = normalizeTradingSymbol(rawSymbol || 'XAUUSD') || 'XAUUSD';
   const limit = Math.min(Math.max(Number(rawLimit) || 100, 30), 300);
   const interval = (rawInterval || '1m').toLowerCase();
 
@@ -1081,7 +1081,7 @@ async function fetchMarketKlines(
 
 // 1. Live Market Data Route (Real OANDA Gold + Real Forex TV/Binance + Binance Real Exchange Feeds)
 app.get('/api/market/klines', async (req, res) => {
-  const reqSymbol = (req.query.symbol as string || 'XAUUSD').toUpperCase();
+  const reqSymbol = normalizeTradingSymbol((req.query.symbol as string) || 'XAUUSD') || 'XAUUSD';
   const limit = Math.min(Math.max(parseInt(req.query.limit as string || '100', 10), 30), 200);
   const interval = (req.query.interval as string || '1m').toLowerCase();
   const result = await fetchMarketKlines(reqSymbol, interval, limit);
@@ -5001,8 +5001,8 @@ app.post('/api/telegram/broadcast-signal', async (req, res) => {
       return res.status(400).json({ ok: false, messageFa: 'درخواست نامعتبر است.' });
     }
 
-    const symbol = typeof body.symbol === 'string' && /^[A-Z0-9]{3,12}$/i.test(body.symbol.trim())
-      ? body.symbol.trim().toUpperCase()
+    const symbol = typeof body.symbol === 'string' && /^[A-Z0-9/_-]{2,15}$/i.test(body.symbol.trim())
+      ? normalizeTradingSymbol(body.symbol)
       : undefined;
 
     const signal = body.signal && typeof body.signal === 'object' && !Array.isArray(body.signal)
@@ -5044,8 +5044,8 @@ app.post('/api/telegram/test-signal', async (req, res) => {
       return res.status(400).json({ ok: false, messageFa: 'درخواست نامعتبر است.' });
     }
 
-    const symbol = typeof body?.symbol === 'string' && /^[A-Z0-9]{3,12}$/i.test(body.symbol.trim())
-      ? body.symbol.trim().toUpperCase()
+    const symbol = typeof body?.symbol === 'string' && /^[A-Z0-9/_-]{2,15}$/i.test(body.symbol.trim())
+      ? normalizeTradingSymbol(body.symbol)
       : 'XAUUSD';
     const side = body?.side === 'SELL' ? 'SELL' : 'BUY';
 

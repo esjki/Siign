@@ -152,6 +152,39 @@ function isValidChatId(val: string): boolean {
   return /^-?\d{5,20}$/.test(val) || /^@[a-zA-Z0-9_]{5,32}$/.test(val);
 }
 
+const SYMBOL_ALIAS_MAP: Record<string, string> = {
+  ETH: 'ETHUSDT',
+  ETHUSD: 'ETHUSDT',
+  ETHUSDT: 'ETHUSDT',
+  BTC: 'BTCUSDT',
+  BTCUSD: 'BTCUSDT',
+  BTCUSDT: 'BTCUSDT',
+  SOL: 'SOLUSDT',
+  SOLUSD: 'SOLUSDT',
+  SOLUSDT: 'SOLUSDT',
+  BNB: 'BNBUSDT',
+  BNBUSD: 'BNBUSDT',
+  BNBUSDT: 'BNBUSDT',
+  XRP: 'XRPUSDT',
+  XRPUSD: 'XRPUSDT',
+  XRPUSDT: 'XRPUSDT',
+  GOLD: 'XAUUSD',
+  XAU: 'XAUUSD',
+  XAUUSD: 'XAUUSD',
+  PAXG: 'XAUUSD',
+  PAXGUSD: 'XAUUSD',
+  PAXGUSDT: 'XAUUSD',
+};
+
+export function normalizeTradingSymbol(raw?: string | null): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[\s/_-]+/g, '');
+  if (!cleaned) return '';
+  return SYMBOL_ALIAS_MAP[cleaned] || cleaned;
+}
+
 class Telegram247Service {
   private deps: TelegramServiceDeps | null = null;
   private started = false;
@@ -192,6 +225,7 @@ class Telegram247Service {
   private scanTimer: NodeJS.Timeout | null = null;
   private outcomeTimer: NodeJS.Timeout | null = null;
   private whaleTimer: NodeJS.Timeout | null = null;
+  private checkingOutcomes = false;
 
   constructor() {
     this.loadState();
@@ -355,7 +389,7 @@ class Telegram247Service {
 
     this.outcomeTimer = setInterval(() => {
       void this.checkTrackedOutcomes();
-    }, 10 * 1000);
+    }, 5 * 1000);
 
     // Real on-chain Hyperliquid Smart-Wallet Cluster scanner (>= N winning wallets consensus)
     setTimeout(() => {
@@ -725,7 +759,8 @@ class Telegram247Service {
     }
 
     if (cmd === '/signal') {
-      const targetSym = ALLOWED_SCAN_PAIRS.includes(arg as any) ? arg : 'XAUUSD';
+      const normalized = normalizeTradingSymbol(arg);
+      const targetSym = arg ? (normalized || 'XAUUSD') : 'XAUUSD';
       await this.replyWithLiveSignal(chatId, targetSym);
       return;
     }
@@ -788,8 +823,9 @@ class Telegram247Service {
     );
   }
 
-  private async replyWithLiveSignal(chatId: string, symbol: string) {
+  private async replyWithLiveSignal(chatId: string, rawSymbol: string) {
     if (!this.deps) return;
+    const symbol = normalizeTradingSymbol(rawSymbol);
     if (!ALLOWED_SCAN_PAIRS.includes(symbol as any)) {
       await this.sendMessage(chatId, `⚠️ نماد پشتیبانی نمی‌شود. نمادهای مجاز: <code>${ALLOWED_SCAN_PAIRS.join(', ')}</code>`);
       return;
@@ -974,16 +1010,25 @@ class Telegram247Service {
       payload.reply_markup = replyMarkup;
     }
 
-    const res = await this.callTelegramApi('sendMessage', payload, 10000);
-    if (!res.ok) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await this.callTelegramApi('sendMessage', payload, 10000);
+      if (res.ok) return true;
+
       // Remove blocked/invalid chat IDs cleanly if Telegram rejects permanently
       if (res.error_code === 403 || (res.error_code === 400 && /chat not found/i.test(res.description || ''))) {
         this.subscribers.delete(chatId);
         this.saveState();
+        return false;
       }
-      return false;
+
+      if (attempt === 0) {
+        const waitMs = res.error_code === 429 ? 1800 : 1200;
+        await new Promise(resolve => setTimeout(resolve, waitMs));
+      } else {
+        this.lastError = res.description || `Telegram error (${res.error_code || 'network'})`;
+      }
     }
-    return true;
+    return false;
   }
 
   private async broadcastHtml(htmlText: string, replyMarkup?: Record<string, unknown>): Promise<number> {
@@ -1072,23 +1117,25 @@ class Telegram247Service {
   }
 
   private hasActiveSignalOnSymbol(symbol: string): TrackedTelegramSignal | undefined {
+    const norm = normalizeTradingSymbol(symbol);
     const maxAgeMs = 12 * 60 * 60 * 1000;
     const now = Date.now();
     return this.trackedSignals.find(
       t =>
-        t.symbol === symbol &&
+        normalizeTradingSymbol(t.symbol) === norm &&
         (t.status === 'ACTIVE' || t.status === 'TP1_HIT') &&
         now - t.openedAt < maxAgeMs
     );
   }
 
   private trackSignal(signal: ScalpSignal) {
+    const normalizedPair = normalizeTradingSymbol(signal.pair) || signal.pair;
     const direction: 'LONG' | 'SHORT' = signal.type.includes('BUY') ? 'LONG' : 'SHORT';
     // Never duplicate or open an opposite trade while a signal on this symbol is already active
-    if (this.hasActiveSignalOnSymbol(signal.pair)) return;
+    if (this.hasActiveSignalOnSymbol(normalizedPair)) return;
 
     const metrics = calculatePositionMetrics({
-      pair: signal.pair,
+      pair: normalizedPair,
       entryPrice: signal.entryPrice,
       stopLoss: signal.stopLoss,
       tp1: signal.tp1,
@@ -1100,7 +1147,7 @@ class Telegram247Service {
 
     const tracked: TrackedTelegramSignal = {
       id: signal.id,
-      symbol: signal.pair,
+      symbol: normalizedPair,
       direction,
       signalType: signal.type,
       entryPrice: signal.entryPrice,
@@ -1325,141 +1372,291 @@ class Telegram247Service {
   }
 
   private async checkTrackedOutcomes(): Promise<void> {
-    if (!this.deps || !this.settings.autoOutcomeUpdates) return;
+    if (!this.deps || !this.settings.autoOutcomeUpdates || this.checkingOutcomes) return;
     const activeItems = this.trackedSignals.filter(t => t.status === 'ACTIVE' || t.status === 'TP1_HIT');
     if (activeItems.length === 0) return;
 
-    let prices: Record<string, number>;
+    this.checkingOutcomes = true;
     try {
-      prices = await this.deps.getLivePriceMap();
-    } catch {
-      return;
-    }
-
-    // Fallback mid prices from Hyperliquid if any tracked wallet-cluster coin isn't in core priceMap
-    const missingPrices = activeItems.some(t => !Number.isFinite(prices[t.symbol]) || prices[t.symbol] <= 0);
-    if (missingPrices) {
-      const hlMids = await walletClusterScanner.fetchAllMids().catch(() => ({}));
-      prices = { ...hlMids, ...prices };
-    }
-
-    let stateChanged = false;
-    for (const item of activeItems) {
-      const livePrice = prices[item.symbol];
-      if (!Number.isFinite(livePrice) || livePrice <= 0) continue;
-
-      const isLong = item.direction === 'LONG';
-      const elapsedFa = formatDurationFa(Date.now() - item.openedAt);
-      const sym = item.symbol;
-
-      // 1. Check TP2 full target first
-      if ((isLong && livePrice >= item.tp2) || (!isLong && livePrice <= item.tp2)) {
-        item.status = 'TP2_HIT';
-        stateChanged = true;
-        this.recordOutcomeLesson(item, 'TP2_HIT');
-        const stats = this.buildOutcomeStats(item, item.tp2);
-        const msg = [
-          `🏆 <b>تارگت نهایی (TP2) زده شد — ${escapeHtml(sym)}</b>`,
-          '',
-          `• جهت: <b>${item.direction}</b> | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
-          `• قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, livePrice)}</code> (TP2: <code>${formatSymbolDisplayPrice(sym, item.tp2)}</code>)`,
-          `• ⚖️ حجم (Lot): <code>${escapeHtml(stats.formattedVolume)}</code> | ⚡ اهرم: <code>1:${stats.leverage}</code>`,
-          `• 📈 <b>درصد سود:</b> <b>${stats.accountPnlText} بالانس</b> (<code>${stats.pnlUsdText}</code> | با اهرم روی مارجین: <b>${stats.marginRoiText}</b> | حرکت قیمت: <code>${stats.priceMoveText}</code>)`,
-          `• مدت معامله: ${elapsedFa} | وضعیت: <b>بسته با سود کامل ✅</b>`,
-        ].join('\n');
-        const delivered = await this.broadcastHtml(msg);
-        this.pushLog({
-          kind: 'OUTCOME',
-          symbol: sym,
-          summaryFa: `تارگت ۲ ${sym} زده شد (${stats.accountPnlText} | ${stats.formattedVolume}).`,
-          deliveredCount: delivered,
-          status: delivered > 0 ? 'SENT' : 'SKIPPED',
-        });
-        continue;
+      let prices: Record<string, number> = {};
+      try {
+        prices = await this.deps.getLivePriceMap();
+      } catch {
+        prices = {};
       }
 
-      // 2. Check TP1 -> trigger risk-free notification
-      if (!item.tp1Hit && ((isLong && livePrice >= item.tp1) || (!isLong && livePrice <= item.tp1))) {
-        item.tp1Hit = true;
-        item.status = 'TP1_HIT';
-        stateChanged = true;
-        const stats = this.buildOutcomeStats(item, item.tp1);
-        const msg = [
-          `🎯 <b>تارگت اول (TP1) زده شد — ${escapeHtml(sym)}</b>`,
-          '',
-          `• جهت: <b>${item.direction}</b> | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
-          `• قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, livePrice)}</code> (TP1: <code>${formatSymbolDisplayPrice(sym, item.tp1)}</code>)`,
-          `• ⚖️ حجم (Lot): <code>${escapeHtml(stats.formattedVolume)}</code> | ⚡ اهرم: <code>1:${stats.leverage}</code>`,
-          `• 📈 <b>درصد سود تا اینجا:</b> <b>${stats.accountPnlText} بالانس</b> (<code>${stats.pnlUsdText}</code> | با اهرم روی مارجین: <b>${stats.marginRoiText}</b> | حرکت قیمت: <code>${stats.priceMoveText}</code>)`,
-          '🛡️ <b>پیشنهاد اسنایپر:</b> بخشی از سود را ذخیره کنید و استاپ‌لاس را روی نقطه ورود (ریسک‌فری) قرار دهید.',
-        ].join('\n');
-        const delivered = await this.broadcastHtml(msg);
-        this.pushLog({
-          kind: 'OUTCOME',
-          symbol: sym,
-          summaryFa: `تارگت ۱ ${sym} زده شد (${stats.accountPnlText} | ${stats.formattedVolume}).`,
-          deliveredCount: delivered,
-          status: delivered > 0 ? 'SENT' : 'SKIPPED',
-        });
-        continue;
+      // Normalize symbol keys on tracked signals and load Hyperliquid mids if any coin isn't in core priceMap
+      const uniqueSyms = Array.from(
+        new Set(activeItems.map(t => normalizeTradingSymbol(t.symbol) || t.symbol))
+      );
+      const missingPrices = uniqueSyms.some(sym => !Number.isFinite(prices[sym]) || prices[sym] <= 0);
+      if (missingPrices) {
+        const hlMids = await walletClusterScanner.fetchAllMids().catch(() => ({}));
+        prices = { ...hlMids, ...prices };
       }
 
-      // 3. Check Breakeven exit if TP1 already hit, otherwise SL
-      if (item.tp1Hit) {
-        if ((isLong && livePrice <= item.entryPrice) || (!isLong && livePrice >= item.entryPrice)) {
-          item.status = 'BREAKEVEN_EXIT';
+      // Fetch real 1m candles per unique active symbol so brief wicks between polls NEVER miss TP1/TP2/SL
+      const bars1mMap = new Map<string, Candle[]>();
+      await Promise.all(
+        uniqueSyms.map(async sym => {
+          try {
+            const res = await this.deps!.fetchKlines(sym, '1m', 30);
+            const src = String(res.source || '');
+            if (res.candles && res.candles.length > 0 && !src.includes('synthetic') && src !== 'oanda_direct_live') {
+              bars1mMap.set(sym, res.candles);
+              return;
+            }
+          } catch {
+            // Try HL fallback below for crypto coins
+          }
+          if (!isForexSymbol(sym) && sym !== 'XAUUSD') {
+            const coin = sym.replace(/USDT$/, '');
+            const hlBars = await walletClusterScanner.fetchHyperliquidCandles(coin, '1m', 30).catch(() => [] as Candle[]);
+            if (hlBars.length > 0) {
+              bars1mMap.set(sym, hlBars);
+            }
+          }
+        })
+      );
+
+      let stateChanged = false;
+      const hasBotTargets = Boolean(this.getBotToken()) && this.getActiveTargets().length > 0;
+
+      for (const item of activeItems) {
+        const sym = normalizeTradingSymbol(item.symbol) || item.symbol;
+        if (item.symbol !== sym) {
+          item.symbol = sym;
           stateChanged = true;
-          this.recordOutcomeLesson(item, 'BREAKEVEN_EXIT');
-          const lev = item.leverage || this.settings.leverage;
-          const vol = item.formattedVolume || `${item.lotSize || 0.01} Lot`;
-          const msg = [
-            `🔒 <b>خروج بدون ضرر (ریسک‌فری) — ${escapeHtml(sym)}</b>`,
-            `• جهت: <b>${item.direction}</b> | ورود و خروج: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
-            `• ⚖️ حجم (Lot): <code>${escapeHtml(vol)}</code> | ⚡ اهرم: <code>1:${lev}</code>`,
-            `• 📊 نتیجه نهایی: <b>۰.۰۰٪</b> (قیمت پس از تاچ TP1 به نقطه ورود برگشت و معامله بدون ضرر بسته شد).`,
-          ].join('\n');
-          const delivered = await this.broadcastHtml(msg);
-          this.pushLog({
-            kind: 'OUTCOME',
-            symbol: sym,
-            summaryFa: `خروج ریسک‌فری ${sym} پس از TP1 (0% | ${vol}).`,
-            deliveredCount: delivered,
-            status: delivered > 0 ? 'SENT' : 'SKIPPED',
+        }
+
+        const barsAll = bars1mMap.get(sym) || [];
+        // Strictly check 1m bars that opened AFTER item.openedAt so pre-entry wicks in the opening bar never count
+        const barsAfterOpen = barsAll
+          .filter(c => Number.isFinite(c.time) && c.time > item.openedAt)
+          .sort((a, b) => a.time - b.time);
+
+        let livePrice = prices[sym];
+        if ((!Number.isFinite(livePrice) || livePrice <= 0) && barsAll.length > 0) {
+          livePrice = barsAll[barsAll.length - 1].close;
+        }
+
+        type Checkpoint = {
+          time: number;
+          open: number;
+          high: number;
+          low: number;
+          close: number;
+          isLiveTick: boolean;
+        };
+        const checkpoints: Checkpoint[] = barsAfterOpen.map(c => ({
+          time: c.time,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+          isLiveTick: false,
+        }));
+        if (Number.isFinite(livePrice) && livePrice > 0) {
+          checkpoints.push({
+            time: Date.now(),
+            open: livePrice,
+            high: livePrice,
+            low: livePrice,
+            close: livePrice,
+            isLiveTick: true,
           });
         }
-      } else if ((isLong && livePrice <= item.stopLoss) || (!isLong && livePrice >= item.stopLoss)) {
-        item.status = 'SL_HIT';
-        stateChanged = true;
-        this.recordOutcomeLesson(item, 'SL_HIT');
-        // Engage anti-revenge / anti-flip cooldown lock on this symbol after SL
-        this.postSlLocks.set(sym, {
-          timestamp: Date.now(),
-          failedDirection: item.direction,
-        });
-        const stats = this.buildOutcomeStats(item, item.stopLoss);
-        const msg = [
-          `🛑 <b>حد ضرر (SL) زده شد — ${escapeHtml(sym)}</b>`,
-          '',
-          `• جهت: <b>${item.direction}</b> | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
-          `• حد ضرر: <code>${formatSymbolDisplayPrice(sym, item.stopLoss)}</code> | قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, livePrice)}</code>`,
-          `• ⚖️ حجم (Lot): <code>${escapeHtml(stats.formattedVolume)}</code> | ⚡ اهرم: <code>1:${stats.leverage}</code>`,
-          `• 📉 <b>درصد ضرر:</b> <b>${stats.accountPnlText} بالانس</b> (<code>${stats.pnlUsdText}</code> | با اهرم روی مارجین: <b>${stats.marginRoiText}</b> | حرکت قیمت: <code>${stats.priceMoveText}</code>)`,
-          `• مدت معامله: ${elapsedFa}`,
-          '🛡️ <i>معامله با حد ضرر بسته شد و درس آن در حافظه مدل فکری ثبت گردید؛ قفل ضدضرر فعال شد.</i>',
-        ].join('\n');
-        const delivered = await this.broadcastHtml(msg);
-        this.pushLog({
-          kind: 'OUTCOME',
-          symbol: sym,
-          summaryFa: `حد ضرر ${sym} زده شد (${stats.accountPnlText} | ${stats.formattedVolume}).`,
-          deliveredCount: delivered,
-          status: delivered > 0 ? 'SENT' : 'SKIPPED',
-        });
-      }
-    }
+        if (checkpoints.length === 0) continue;
 
-    if (stateChanged) {
-      this.saveState();
+        const isLong = item.direction === 'LONG';
+        const displayPrice = Number.isFinite(livePrice) && livePrice > 0
+          ? livePrice
+          : checkpoints[checkpoints.length - 1].close;
+        const elapsedFa = formatDurationFa(Date.now() - item.openedAt);
+
+        let tp1TriggeredThisPassAtTime: number | null = null;
+
+        for (const cp of checkpoints) {
+          if (item.status === 'TP2_HIT' || item.status === 'SL_HIT' || item.status === 'BREAKEVEN_EXIT') {
+            break;
+          }
+
+          const hitTp2 = isLong ? cp.high >= item.tp2 : cp.low <= item.tp2;
+          const hitTp1 = isLong ? cp.high >= item.tp1 : cp.low <= item.tp1;
+          const hitSl = isLong ? cp.low <= item.stopLoss : cp.high >= item.stopLoss;
+          const hitBe = isLong ? cp.low <= item.entryPrice : cp.high >= item.entryPrice;
+
+          if (!item.tp1Hit) {
+            // If both SL and TP1 occurred inside the same 1m candle, resolve which bound was nearer to candle open
+            if (hitSl && hitTp1) {
+              const slFirst = isLong
+                ? Math.abs(cp.open - cp.low) <= Math.abs(cp.high - cp.open)
+                : Math.abs(cp.high - cp.open) <= Math.abs(cp.open - cp.low);
+              if (slFirst) {
+                item.status = 'SL_HIT';
+                stateChanged = true;
+                this.recordOutcomeLesson(item, 'SL_HIT');
+                this.postSlLocks.set(sym, { timestamp: Date.now(), failedDirection: item.direction });
+                const stats = this.buildOutcomeStats(item, item.stopLoss);
+                const msg = [
+                  `🛑 <b>حد ضرر (SL) زده شد — ${escapeHtml(sym)}</b>`,
+                  '',
+                  `• جهت: <b>${item.direction}</b> | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
+                  `• حد ضرر: <code>${formatSymbolDisplayPrice(sym, item.stopLoss)}</code> | قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, displayPrice)}</code>`,
+                  `• ⚖️ حجم (Lot): <code>${escapeHtml(stats.formattedVolume)}</code> | ⚡ اهرم: <code>1:${stats.leverage}</code>`,
+                  `• 📉 <b>درصد ضرر:</b> <b>${stats.accountPnlText} بالانس</b> (<code>${stats.pnlUsdText}</code> | با اهرم روی مارجین: <b>${stats.marginRoiText}</b> | حرکت قیمت: <code>${stats.priceMoveText}</code>)`,
+                  `• مدت معامله: ${elapsedFa}`,
+                  '🛡️ <i>معامله با حد ضرر بسته شد و درس آن در حافظه مدل فکری ثبت گردید؛ قفل ضدضرر فعال شد.</i>',
+                ].join('\n');
+                const delivered = await this.broadcastHtml(msg);
+                this.pushLog({
+                  kind: 'OUTCOME',
+                  symbol: sym,
+                  summaryFa: `حد ضرر ${sym} زده شد (${stats.accountPnlText} | ${stats.formattedVolume}).`,
+                  deliveredCount: delivered,
+                  status: delivered > 0 ? 'SENT' : hasBotTargets ? 'ERROR' : 'SKIPPED',
+                });
+                break;
+              }
+            }
+
+            if (hitSl && !hitTp1) {
+              item.status = 'SL_HIT';
+              stateChanged = true;
+              this.recordOutcomeLesson(item, 'SL_HIT');
+              this.postSlLocks.set(sym, { timestamp: Date.now(), failedDirection: item.direction });
+              const stats = this.buildOutcomeStats(item, item.stopLoss);
+              const msg = [
+                `🛑 <b>حد ضرر (SL) زده شد — ${escapeHtml(sym)}</b>`,
+                '',
+                `• جهت: <b>${item.direction}</b> | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
+                `• حد ضرر: <code>${formatSymbolDisplayPrice(sym, item.stopLoss)}</code> | قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, displayPrice)}</code>`,
+                `• ⚖️ حجم (Lot): <code>${escapeHtml(stats.formattedVolume)}</code> | ⚡ اهرم: <code>1:${stats.leverage}</code>`,
+                `• 📉 <b>درصد ضرر:</b> <b>${stats.accountPnlText} بالانس</b> (<code>${stats.pnlUsdText}</code> | با اهرم روی مارجین: <b>${stats.marginRoiText}</b> | حرکت قیمت: <code>${stats.priceMoveText}</code>)`,
+                `• مدت معامله: ${elapsedFa}`,
+                '🛡️ <i>معامله با حد ضرر بسته شد و درس آن در حافظه مدل فکری ثبت گردید؛ قفل ضدضرر فعال شد.</i>',
+              ].join('\n');
+              const delivered = await this.broadcastHtml(msg);
+              this.pushLog({
+                kind: 'OUTCOME',
+                symbol: sym,
+                summaryFa: `حد ضرر ${sym} زده شد (${stats.accountPnlText} | ${stats.formattedVolume}).`,
+                deliveredCount: delivered,
+                status: delivered > 0 ? 'SENT' : hasBotTargets ? 'ERROR' : 'SKIPPED',
+              });
+              break;
+            }
+
+            if (hitTp2) {
+              item.tp1Hit = true;
+              item.status = 'TP2_HIT';
+              stateChanged = true;
+              this.recordOutcomeLesson(item, 'TP2_HIT');
+              const stats = this.buildOutcomeStats(item, item.tp2);
+              const msg = [
+                `🎯🏆 <b>تارگت اول (TP1) و تارگت نهایی (TP2) زده شدند — ${escapeHtml(sym)}</b>`,
+                '',
+                `• جهت: <b>${item.direction}</b> | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
+                `• TP1: <code>${formatSymbolDisplayPrice(sym, item.tp1)}</code> ✅ | TP2: <code>${formatSymbolDisplayPrice(sym, item.tp2)}</code> ✅`,
+                `• قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, displayPrice)}</code>`,
+                `• ⚖️ حجم (Lot): <code>${escapeHtml(stats.formattedVolume)}</code> | ⚡ اهرم: <code>1:${stats.leverage}</code>`,
+                `• 📈 <b>درصد سود:</b> <b>${stats.accountPnlText} بالانس</b> (<code>${stats.pnlUsdText}</code> | با اهرم روی مارجین: <b>${stats.marginRoiText}</b> | حرکت قیمت: <code>${stats.priceMoveText}</code>)`,
+                `• مدت معامله: ${elapsedFa} | وضعیت: <b>بسته با سود کامل ✅</b>`,
+              ].join('\n');
+              const delivered = await this.broadcastHtml(msg);
+              this.pushLog({
+                kind: 'OUTCOME',
+                symbol: sym,
+                summaryFa: `تارگت ۱ و ۲ ${sym} زده شدند (${stats.accountPnlText} | ${stats.formattedVolume}).`,
+                deliveredCount: delivered,
+                status: delivered > 0 ? 'SENT' : hasBotTargets ? 'ERROR' : 'SKIPPED',
+              });
+              break;
+            }
+
+            if (hitTp1) {
+              item.tp1Hit = true;
+              item.status = 'TP1_HIT';
+              stateChanged = true;
+              tp1TriggeredThisPassAtTime = cp.time;
+              const stats = this.buildOutcomeStats(item, item.tp1);
+              const msg = [
+                `🎯 <b>تارگت اول (TP1) زده شد — ${escapeHtml(sym)}</b>`,
+                '',
+                `• جهت: <b>${item.direction}</b> | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
+                `• قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, displayPrice)}</code> (TP1: <code>${formatSymbolDisplayPrice(sym, item.tp1)}</code>)`,
+                `• ⚖️ حجم (Lot): <code>${escapeHtml(stats.formattedVolume)}</code> | ⚡ اهرم: <code>1:${stats.leverage}</code>`,
+                `• 📈 <b>درصد سود تا اینجا:</b> <b>${stats.accountPnlText} بالانس</b> (<code>${stats.pnlUsdText}</code> | با اهرم روی مارجین: <b>${stats.marginRoiText}</b> | حرکت قیمت: <code>${stats.priceMoveText}</code>)`,
+                '🛡️ <b>پیشنهاد اسنایپر:</b> بخشی از سود را ذخیره کنید و استاپ‌لاس را روی نقطه ورود (ریسک‌فری) قرار دهید.',
+              ].join('\n');
+              const delivered = await this.broadcastHtml(msg);
+              this.pushLog({
+                kind: 'OUTCOME',
+                symbol: sym,
+                summaryFa: `تارگت ۱ ${sym} زده شد (${stats.accountPnlText} | ${stats.formattedVolume}).`,
+                deliveredCount: delivered,
+                status: delivered > 0 ? 'SENT' : hasBotTargets ? 'ERROR' : 'SKIPPED',
+              });
+              continue;
+            }
+          } else {
+            // TP1 already hit: watch for TP2 first, or Breakeven exit on subsequent candles/ticks
+            if (hitTp2) {
+              item.status = 'TP2_HIT';
+              stateChanged = true;
+              this.recordOutcomeLesson(item, 'TP2_HIT');
+              const stats = this.buildOutcomeStats(item, item.tp2);
+              const msg = [
+                `🏆 <b>تارگت نهایی (TP2) زده شد — ${escapeHtml(sym)}</b>`,
+                '',
+                `• جهت: <b>${item.direction}</b> | ورود: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
+                `• قیمت فعلی: <code>${formatSymbolDisplayPrice(sym, displayPrice)}</code> (TP2: <code>${formatSymbolDisplayPrice(sym, item.tp2)}</code>)`,
+                `• ⚖️ حجم (Lot): <code>${escapeHtml(stats.formattedVolume)}</code> | ⚡ اهرم: <code>1:${stats.leverage}</code>`,
+                `• 📈 <b>درصد سود:</b> <b>${stats.accountPnlText} بالانس</b> (<code>${stats.pnlUsdText}</code> | با اهرم روی مارجین: <b>${stats.marginRoiText}</b> | حرکت قیمت: <code>${stats.priceMoveText}</code>)`,
+                `• مدت معامله: ${elapsedFa} | وضعیت: <b>بسته با سود کامل ✅</b>`,
+              ].join('\n');
+              const delivered = await this.broadcastHtml(msg);
+              this.pushLog({
+                kind: 'OUTCOME',
+                symbol: sym,
+                summaryFa: `تارگت ۲ ${sym} زده شد (${stats.accountPnlText} | ${stats.formattedVolume}).`,
+                deliveredCount: delivered,
+                status: delivered > 0 ? 'SENT' : hasBotTargets ? 'ERROR' : 'SKIPPED',
+              });
+              break;
+            }
+
+            if (hitBe && cp.time !== tp1TriggeredThisPassAtTime) {
+              item.status = 'BREAKEVEN_EXIT';
+              stateChanged = true;
+              this.recordOutcomeLesson(item, 'BREAKEVEN_EXIT');
+              const lev = item.leverage || this.settings.leverage;
+              const vol = item.formattedVolume || `${item.lotSize || 0.01} Lot`;
+              const msg = [
+                `🔒 <b>خروج بدون ضرر (ریسک‌فری) — ${escapeHtml(sym)}</b>`,
+                `• جهت: <b>${item.direction}</b> | ورود و خروج: <code>${formatSymbolDisplayPrice(sym, item.entryPrice)}</code>`,
+                `• ⚖️ حجم (Lot): <code>${escapeHtml(vol)}</code> | ⚡ اهرم: <code>1:${lev}</code>`,
+                `• 📊 نتیجه نهایی: <b>۰.۰۰٪</b> (قیمت پس از تاچ TP1 به نقطه ورود برگشت و معامله بدون ضرر بسته شد).`,
+              ].join('\n');
+              const delivered = await this.broadcastHtml(msg);
+              this.pushLog({
+                kind: 'OUTCOME',
+                symbol: sym,
+                summaryFa: `خروج ریسک‌فری ${sym} پس از TP1 (0% | ${vol}).`,
+                deliveredCount: delivered,
+                status: delivered > 0 ? 'SENT' : hasBotTargets ? 'ERROR' : 'SKIPPED',
+              });
+              break;
+            }
+          }
+        }
+      }
+
+      if (stateChanged) {
+        this.saveState();
+      }
+    } finally {
+      this.checkingOutcomes = false;
     }
   }
 
@@ -2095,7 +2292,7 @@ class Telegram247Service {
       };
     }
 
-    const symbol = (input.signal?.pair || input.symbol || 'XAUUSD').toUpperCase();
+    const symbol = normalizeTradingSymbol(input.signal?.pair || input.symbol || 'XAUUSD') || 'XAUUSD';
     let finalSignal: ScalpSignal | null = null;
     let livePrice: number | undefined;
 
@@ -2107,7 +2304,7 @@ class Telegram247Service {
       typeof input.signal.tp2 === 'number' &&
       input.signal.type
     ) {
-      finalSignal = input.signal as ScalpSignal;
+      finalSignal = { ...(input.signal as ScalpSignal), pair: symbol };
       livePrice = input.signal.entryPrice;
     } else if (this.deps && ALLOWED_SCAN_PAIRS.includes(symbol as any)) {
       const [{ candles, latestPrice }, klines1h] = await Promise.all([
@@ -2181,8 +2378,9 @@ class Telegram247Service {
     tp2?: number;
     messageFa: string;
   }> {
-    const symbol = (input.symbol && ALLOWED_SCAN_PAIRS.includes(input.symbol.toUpperCase() as any))
-      ? input.symbol.toUpperCase()
+    const normSymbol = normalizeTradingSymbol(input.symbol);
+    const symbol = normSymbol && ALLOWED_SCAN_PAIRS.includes(normSymbol as any)
+      ? normSymbol
       : 'XAUUSD';
     const side: 'BUY' | 'SELL' = input.side === 'SELL' ? 'SELL' : 'BUY';
 
@@ -2350,7 +2548,7 @@ class Telegram247Service {
       const validPairs = Array.from(
         new Set(
           patch.scanPairs
-            .map(p => String(p).toUpperCase().trim())
+            .map(p => normalizeTradingSymbol(String(p)))
             .filter(p => ALLOWED_SCAN_PAIRS.includes(p as any))
         )
       );

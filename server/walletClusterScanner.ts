@@ -217,7 +217,7 @@ class RealWalletClusterScanner {
 
   public async fetchHyperliquidCandles(
     coinOrSymbol: string,
-    interval: '5m' | '15m' | '1h',
+    interval: '1m' | '5m' | '15m' | '1h',
     limit = 80
   ): Promise<Candle[]> {
     let coin = String(coinOrSymbol || '')
@@ -228,11 +228,13 @@ class RealWalletClusterScanner {
     if (!coin) return [];
 
     const intervalMs =
-      interval === '5m'
-        ? 5 * 60 * 1000
-        : interval === '1h'
-          ? 60 * 60 * 1000
-          : 15 * 60 * 1000;
+      interval === '1m'
+        ? 60 * 1000
+        : interval === '5m'
+          ? 5 * 60 * 1000
+          : interval === '1h'
+            ? 60 * 60 * 1000
+            : 15 * 60 * 1000;
     const endTime = Date.now();
     const startTime = endTime - Math.max(limit + 10, 40) * intervalMs;
 
